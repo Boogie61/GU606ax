@@ -1,37 +1,38 @@
-//! `gud` — GU606AX sistem daemon'u.
+//! `gud` — the GU606AX system daemon.
 //!
-//! **Tek işi var ve yerine konamaz:** kernel her profil değişiminde
-//! `custom_fan_curves[*].enabled = false` yapıyor. Yani özel fan eğrisi profil
-//! değiştikçe sessizce düşüyor ve bunu ancak sürekli nöbet tutan bir şey
-//! düzeltebilir. `gud`'un doğum gerekçesi budur; başka hiçbir şey için root
-//! gerekmiyor.
+//! **It has exactly one job and nothing can replace it:** on every profile change
+//! the kernel sets `custom_fan_curves[*].enabled = false`. So the custom fan curve
+//! silently drops as the profile changes, and only something that keeps watch
+//! continuously can fix it. That is `gud`'s reason for existing; nothing else
+//! needs root.
 //!
-//! **Neden `poll(POLLPRI)`:** `/sys/firmware/acpi/platform_profile` dört yazma
-//! yolunun (sınıf düğümü, toplu düğüm, Fn tuşu, `ttp`) dördünde de uyandırılan
-//! tek düğüm. Sınıf düğümünün kendi `profile` attribute'u `sysfs_notify`
-//! **etmiyor** — orayı izlersek quiet yazan her yolu kaçırırız.
+//! **Why `poll(POLLPRI)`:** `/sys/firmware/acpi/platform_profile` is the only node
+//! woken up on all four of the write paths (class node, aggregate node, Fn key,
+//! `ttp`). The class node's own `profile` attribute does **not** `sysfs_notify` —
+//! watching that one would make us miss every path that writes quiet.
 //!
-//! ⚠️ **Busy-loop tuzağı:** taze bir fd'de okumadan `poll` edilirse
-//! `POLLPRI|POLLERR` anında ve sürekli dönüyor → %100 CPU. Her turda **EOF'a
-//! kadar okunup** sonra `poll` edilir. `POLLIN` izlenmez (sysfs
-//! `DEFAULT_POLLMASK` ile daima hazır görünür).
+//! ⚠️ **Busy-loop pitfall:** if a fresh fd is `poll`ed without reading it,
+//! `POLLPRI|POLLERR` returns instantly and continuously → 100% CPU. Every round
+//! reads **to EOF** first and then polls. `POLLIN` is not watched (with the sysfs
+//! `DEFAULT_POLLMASK` it always looks ready).
 //!
-//! **Toplu düğümün DEĞERİ kullanılmaz** — iki sağlayıcının kesişimi olduğu için
-//! `quiet` orada yok ve sağlayıcılar ayrıştığında `custom` dönüyor.
-//! Yalnız olay kaynağıdır; gerçek profil `throttle_thermal_policy`'den okunur.
+//! **The aggregate node's VALUE is not used** — since it is the intersection of two
+//! providers, `quiet` is not there and it returns `custom` when the providers
+//! diverge. It is only an event source; the real profile is read from
+//! `throttle_thermal_policy`.
 
-use gu_core::fan::{self, EgriKumesi, Fan};
-use gu_core::profil::{self, Profil};
+use gu_core::fan::{self, CurveSet, Fan};
+use gu_core::profile::{self, Profile};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::io::AsRawFd;
 use std::time::{Duration, Instant};
 
-const TOPLU: &str = "/sys/firmware/acpi/platform_profile";
-/// EPP ve eğri durumu sinyal üretmiyor — periyodik güvenlik ağı.
-const PERIYOT: Duration = Duration::from_secs(10);
-/// Profil değişiminden sonra sürücünün oturması için.
-const OTURMA_MS: u64 = 250;
+const AGGREGATE: &str = "/sys/firmware/acpi/platform_profile";
+/// EPP and curve state emit no signal — periodic safety net.
+const PERIOD: Duration = Duration::from_secs(10);
+/// So the driver can settle after a profile change.
+const SETTLE_MS: u64 = 250;
 
 fn log(m: &str) {
     println!("gud: {m}");
@@ -42,42 +43,42 @@ fn main() -> std::process::ExitCode {
 
     let arg: Vec<String> = std::env::args().skip(1).collect();
     match arg.first().map(String::as_str) {
-        Some("--kur") => return std::process::ExitCode::from(kur() as u8),
-        Some("--kaldir") => return std::process::ExitCode::from(kaldir() as u8),
-        Some("--tek") => {
-            uygula(profil::etkin());
+        Some("--install") => return std::process::ExitCode::from(install() as u8),
+        Some("--uninstall") => return std::process::ExitCode::from(uninstall() as u8),
+        Some("--once") => {
+            apply(profile::active());
             return std::process::ExitCode::SUCCESS;
         }
         Some(b) => {
-            eprintln!("bilinmeyen argüman: {b} (--kur|--kaldir|--tek)");
+            eprintln!("unknown argument: {b} (--install|--uninstall|--once)");
             return std::process::ExitCode::from(2);
         }
         None => {}
     }
 
     if unsafe { libc::geteuid() } != 0 {
-        eprintln!("gud root gerektiriyor (fan eğrisi düğümleri 644 root:root)");
+        eprintln!("gud requires root (fan curve nodes are 644 root:root)");
         return std::process::ExitCode::FAILURE;
     }
 
-    nobet()
+    watch()
 }
 
-fn nobet() -> std::process::ExitCode {
-    let Ok(mut f) = File::open(TOPLU) else {
-        eprintln!("{TOPLU} açılamadı");
+fn watch() -> std::process::ExitCode {
+    let Ok(mut f) = File::open(AGGREGATE) else {
+        eprintln!("could not open {AGGREGATE}");
         return std::process::ExitCode::FAILURE;
     };
 
-    log("nöbet başladı");
-    let mut son = profil::etkin();
-    uygula(son);
-    let mut son_periyodik = Instant::now();
+    log("watch started");
+    let mut last = profile::active();
+    apply(last);
+    let mut last_periodic = Instant::now();
 
     loop {
-        // ⚠️ ÖNCE EOF'a kadar oku — yoksa poll anında dönüp busy-loop kurar.
-        let mut yut = String::new();
-        let _ = f.read_to_string(&mut yut);
+        // ⚠️ Read to EOF FIRST — otherwise poll returns instantly and sets up a busy loop.
+        let mut drain = String::new();
+        let _ = f.read_to_string(&mut drain);
         use std::io::Seek;
         let _ = f.rewind();
 
@@ -86,96 +87,96 @@ fn nobet() -> std::process::ExitCode {
             events: libc::POLLPRI | libc::POLLERR,
             revents: 0,
         };
-        // Zaman aşımı periyodik denetimi de sürüyor.
-        let n = unsafe { libc::poll(&mut pfd, 1, PERIYOT.as_millis() as i32) };
+        // The timeout also drives the periodic check.
+        let n = unsafe { libc::poll(&mut pfd, 1, PERIOD.as_millis() as i32) };
 
         if n > 0 {
-            // Olay geldi: sürücünün oturmasını bekle, sonra GERÇEK profili oku.
-            std::thread::sleep(Duration::from_millis(OTURMA_MS));
-            let simdi = profil::etkin();
-            if simdi != son {
+            // An event arrived: wait for the driver to settle, then read the REAL profile.
+            std::thread::sleep(Duration::from_millis(SETTLE_MS));
+            let now = profile::active();
+            if now != last {
                 log(&format!(
-                    "profil {} → {}",
-                    son.map(|p| p.ad()).unwrap_or("?"),
-                    simdi.map(|p| p.ad()).unwrap_or("?")
+                    "profile {} → {}",
+                    last.map(|p| p.name()).unwrap_or("?"),
+                    now.map(|p| p.name()).unwrap_or("?")
                 ));
-                uygula(simdi);
-                son = simdi;
+                apply(now);
+                last = now;
             } else {
-                // Profil aynı ama olay geldi — eğri yine de düşmüş olabilir.
-                nobet_tut(simdi);
+                // Same profile but an event arrived — the curve may have dropped anyway.
+                keep_watch(now);
             }
-        } else if son_periyodik.elapsed() >= PERIYOT {
-            nobet_tut(profil::etkin());
-            son_periyodik = Instant::now();
+        } else if last_periodic.elapsed() >= PERIOD {
+            keep_watch(profile::active());
+            last_periodic = Instant::now();
         }
     }
 }
 
-/// Eğri düşmüşse sessizce geri koy. Sıcak yol — yalnız `enable` yazar.
-fn nobet_tut(p: Option<Profil>) {
-    if !ayar_acik() {
+/// Silently put the curve back if it dropped. Hot path — writes only `enable`.
+fn keep_watch(p: Option<Profile>) {
+    if !management_enabled() {
         return;
     }
     for f in [Fan::Cpu, Fan::Gpu] {
-        if fan::etkin_mi(f) == Some(false) {
-            match fan::yeniden_etkinlestir(f) {
+        if fan::is_enabled(f) == Some(false) {
+            match fan::reenable(f) {
                 Ok(()) => log(&format!(
-                    "{} eğrisi düşmüştü, geri kondu ({})",
-                    f.ad(),
-                    fan::etkin_kume(p).ad()
+                    "{} curve had dropped, put back ({})",
+                    f.name(),
+                    fan::active_set(p).name()
                 )),
-                Err(e) => log(&format!("{} yeniden etkinleştirilemedi: {e}", f.ad())),
+                Err(e) => log(&format!("{} could not be re-enabled: {e}", f.name())),
             }
         }
     }
 }
 
-/// Profile göre hazır eğriyi tam olarak yaz (16 değer + en sonda enable).
-fn uygula(p: Option<Profil>) {
-    if !ayar_acik() {
-        log("fan eğrisi yönetimi kapalı (/etc/gu/fan-egrisi yok)");
+/// Write the preset curve for the profile in full (16 values + enable last).
+fn apply(p: Option<Profile>) {
+    if !management_enabled() {
+        log("fan curve management is off (no /etc/gu/fan-curve)");
         return;
     }
-    // Manuel kip açıksa profil dinlenmez — kullanıcının Manuel eğrisi uygulanır.
-    let kume = fan::etkin_kume(p);
-    if kume != EgriKumesi::Manuel && p.is_none() {
-        log("profil okunamadı, eğri uygulanmadı");
+    // If manual mode is on the profile is ignored — the user's Manual curve is applied.
+    let set = fan::active_set(p);
+    if set != CurveSet::Manual && p.is_none() {
+        log("could not read the profile, curve not applied");
         return;
     }
     for f in [Fan::Cpu, Fan::Gpu] {
-        let e = fan::egri(kume, f);
-        match fan::yaz(f, &e) {
+        let c = fan::curve(set, f);
+        match fan::write(f, &c) {
             Ok(()) => {
-                // Geri okuma sürücü cache'inden geliyor, DOĞRULAMAZ (mayın 3).
-                // Tek geçerli kanıt RPM; onu `gu fan olc` yapıyor.
-                let etkin = fan::etkin_mi(f) == Some(true);
+                // The read-back comes from the driver's cache, it VERIFIES NOTHING (pitfall 3).
+                // The only valid evidence is RPM; `gu fan measure` does that.
+                let enabled = fan::is_enabled(f) == Some(true);
                 log(&format!(
-                    "{} eğrisi yazıldı ({}{}) enable={} — etki teyidi RPM ile yapılır",
-                    f.ad(),
-                    kume.ad(),
-                    if kume == EgriKumesi::Manuel { ", profilden bağımsız" } else { "" },
-                    if etkin { "1" } else { "?" }
+                    "{} curve written ({}{}) enable={} — effect confirmation is done with RPM",
+                    f.name(),
+                    set.name(),
+                    if set == CurveSet::Manual { ", profile-independent" } else { "" },
+                    if enabled { "1" } else { "?" }
                 ));
             }
-            Err(h) => log(&format!("{} eğrisi yazılamadı: {h}", f.ad())),
+            Err(e) => log(&format!("{} curve could not be written: {e}", f.name())),
         }
     }
 }
 
-/// Fan eğrisi yönetimi açık mı. Varsayılan **kapalı** — kullanıcı açıkça
-/// açmadan `gud` fanlara dokunmaz.
-fn ayar_acik() -> bool {
-    std::path::Path::new("/etc/gu/fan-egrisi").exists()
+/// Is fan curve management on. Default **off** — `gud` does not touch the fans
+/// until the user turns it on explicitly.
+fn management_enabled() -> bool {
+    std::path::Path::new("/etc/gu/fan-curve").exists()
 }
 
-// ---------------------------------------------------------------- kurulum
-const BIRIM: &str = "\
+// ---------------------------------------------------------------- install
+const UNIT: &str = "\
 [Unit]
-Description=gud — GU606AX fan egrisi nobetcisi
-# ⚠️ After=power-profiles-daemon.service YAZILMAZ: ppd'nin unit'indeki
-# After=multi-user.target ile birleşince siralama dongusu kapaniyor ve systemd
-# servisin baslatma isini SESSIZCE siliyor (2026-07-30'da olculdu).
+Description=gud — GU606AX fan curve watchman
+# ⚠️ After=power-profiles-daemon.service IS NOT WRITTEN: combined with the
+# After=multi-user.target in ppd's unit it closes an ordering cycle and systemd
+# SILENTLY drops the start job of the service (measured on 2026-07-30).
 After=dbus.service
 Wants=dbus.service
 
@@ -185,9 +186,9 @@ ExecStart=/usr/local/bin/gud
 Restart=on-failure
 RestartSec=5
 
-# Sertlestirme — bu dort satir yanlis yazilirsa daemon SESSIZCE islevsiz kalir.
-# asusd.service'te ilk ikisi bilerek false; sablonu korukorune kopyalayan biri
-# onlari 'duzeltip' daemon'u calismaz hale getirir.
+# Hardening — if these four lines are written wrong the daemon SILENTLY becomes
+# useless. In asusd.service the first two are false on purpose; someone copying
+# the template blindly would 'fix' them and make the daemon inoperative.
 PrivateDevices=false
 ProtectKernelTunables=false
 ReadWritePaths=/sys
@@ -200,45 +201,45 @@ RestrictAddressFamilies=AF_UNIX AF_NETLINK
 WantedBy=multi-user.target
 ";
 
-fn kur() -> i32 {
+fn install() -> i32 {
     if unsafe { libc::geteuid() } != 0 {
-        eprintln!("kurulum root gerektiriyor:  sudo gud --kur");
+        eprintln!("install requires root:  sudo gud --install");
         return 1;
     }
-    let kendim = match std::env::current_exe() {
+    let self_path = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("kendi yolum bulunamadı: {e}");
+            eprintln!("could not find my own path: {e}");
             return 1;
         }
     };
-    let hedef = "/usr/local/bin/gud";
-    if kendim.display().to_string() != hedef
-        && let Err(e) = std::fs::copy(&kendim, hedef)
+    let target = "/usr/local/bin/gud";
+    if self_path.display().to_string() != target
+        && let Err(e) = std::fs::copy(&self_path, target)
     {
-        eprintln!("kopyalanamadı → {hedef}: {e}");
+        eprintln!("could not copy → {target}: {e}");
         return 1;
     }
-    println!("✔ {hedef}");
+    println!("✔ {target}");
 
-    if let Err(e) = std::fs::write("/etc/systemd/system/gud.service", BIRIM) {
-        eprintln!("birim yazılamadı: {e}");
+    if let Err(e) = std::fs::write("/etc/systemd/system/gud.service", UNIT) {
+        eprintln!("could not write the unit: {e}");
         return 1;
     }
     println!("✔ /etc/systemd/system/gud.service");
 
     let _ = std::fs::create_dir_all("/etc/gu");
-    println!("\nFan eğrisi yönetimi **varsayılan kapalı**. Açmak için:");
-    println!("  sudo touch /etc/gu/fan-egrisi");
+    println!("\nFan curve management is **off by default**. To turn it on:");
+    println!("  sudo touch /etc/gu/fan-curve");
     println!("  sudo systemctl enable --now gud");
-    println!("\nDurum:  systemctl status gud");
-    println!("Günlük: journalctl -u gud -f");
+    println!("\nStatus:  systemctl status gud");
+    println!("Journal: journalctl -u gud -f");
     0
 }
 
-fn kaldir() -> i32 {
+fn uninstall() -> i32 {
     if unsafe { libc::geteuid() } != 0 {
-        eprintln!("kaldırma root gerektiriyor:  sudo gud --kaldir");
+        eprintln!("uninstall requires root:  sudo gud --uninstall");
         return 1;
     }
     for a in [
@@ -248,10 +249,10 @@ fn kaldir() -> i32 {
         let _ = std::process::Command::new("systemctl").args(&a).status();
     }
     let _ = std::fs::remove_file("/etc/systemd/system/gud.service");
-    // Fanları firmware'e geri bırak.
+    // Hand the fans back to the firmware.
     for f in [Fan::Cpu, Fan::Gpu] {
-        let _ = fan::kapat(f);
+        let _ = fan::disable(f);
     }
-    println!("✔ gud kaldırıldı, fanlar firmware eğrisine döndü");
+    println!("✔ gud uninstalled, fans returned to the firmware curve");
     0
 }

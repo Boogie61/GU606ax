@@ -1,5 +1,5 @@
-testler/gu-load
-testler/rapl-perf
+tests/gu-load
+tests/rapl-perf
 __pycache__/
 *.pyc
 *.o

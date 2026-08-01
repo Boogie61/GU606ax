@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""gu — GU606AX kontrol arayüzü (Faz 5).
+"""gu — the GU606AX control interface (Phase 5).
 
-Tasarım kuralı: **bu dosya donanıma dokunmaz.** Tüm okuma `gu json`'dan,
-tüm yazma `gu <komut>` çağrısından geçer. Faz 4'te `gud` gelip CLI D-Bus
-istemcisine dönüştüğünde buradaki hiçbir satır değişmez.
+Design rule: **this file does not touch the hardware.** Every read comes from
+`gu json`, every write goes through `gu <command>`. When `gud` arrives in Phase
+4 and the CLI turns into a D-Bus client, not a line here changes.
 
-İkinci kural: **ekranda görünen her sayı geri okunmuştur.** Bir eylemden sonra
-widget'ı iyimser güncellemek yok; komut çalışır, sonra durum yeniden okunur.
+Second rule: **every number on the screen has been read back.** No optimistic
+widget updates after an action; the command runs, then the state is read again.
 """
 
 import json
@@ -21,507 +21,509 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 APP_ID = "dev.gu606ax.Gu"
-YENILEME_MS = 2000
+REFRESH_MS = 2000
 
-PROFIL_ADLARI = {"quiet": "Sessiz", "balanced": "Dengeli", "performance": "Performans"}
-KAYNAK_ADLARI = {
-    "ac_guclu": "Adaptör (güçlü)",
-    "ac_zayif": "USB-C (zayıf)",
-    "pil": "Pil",
+PROFILE_LABELS = {"quiet": "Quiet", "balanced": "Balanced", "performance": "Performance"}
+SOURCE_LABELS = {
+    "ac_strong": "Adapter (strong)",
+    "ac_weak": "USB-C (weak)",
+    "battery": "Battery",
 }
-PROFIL_SECENEK = ["hatirla", "dokunma", "quiet", "balanced", "performance"]
-PROFIL_SECENEK_ETIKET = [
-    "Hatırla — o kaynakta en son seçtiğim",
-    "Dokunma — profili değiştirme",
-    "Her zaman Sessiz",
-    "Her zaman Dengeli",
-    "Her zaman Performans",
+PROFILE_OPTIONS = ["remember", "leave", "quiet", "balanced", "performance"]
+PROFILE_OPTION_LABELS = [
+    "Remember — whatever I last chose on that source",
+    "Leave — do not change the profile",
+    "Always Quiet",
+    "Always Balanced",
+    "Always Performance",
 ]
 
 
-KUME_SIRA = ["quiet", "balanced", "performance", "manuel"]
+SET_ORDER = ["quiet", "balanced", "performance", "manual"]
 
 
-def gu_root(*args):
-    """Root gerektiren `gu` çağrısı — pkexec ile. Kullanıcı parola sorulur."""
-    yol = shutil.which("gu") or "gu"
-    try:
-        p = subprocess.run(["pkexec", yol, *args], capture_output=True, text=True, timeout=90)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return False, str(e)
-    if p.returncode == 126:
-        return False, "yetkilendirme iptal edildi"
-    return p.returncode == 0, (p.stdout.strip() or p.stderr.strip())
-
-
-def gu(*args, json_cikti=False):
-    """`gu` çağır. Hata fırlatmaz; (basarili, cikti) döner."""
+def gu(*args, json_output=False):
+    """Call `gu`. Never raises; returns (ok, output)."""
     try:
         p = subprocess.run(
             ["gu", *args], capture_output=True, text=True, timeout=15
         )
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, str(e)
-    cikti = p.stdout.strip()
-    if json_cikti:
+    output = p.stdout.strip()
+    if json_output:
         if p.returncode != 0:
             return False, p.stderr.strip()
         try:
-            return True, json.loads(cikti)
+            return True, json.loads(output)
         except json.JSONDecodeError as e:
-            return False, f"JSON çözülemedi: {e}"
-    return p.returncode == 0, cikti or p.stderr.strip()
+            return False, f"could not parse JSON: {e}"
+    return p.returncode == 0, output or p.stderr.strip()
 
 
 
-class EgriGrafigi(Gtk.DrawingArea):
-    """Sürüklenebilir sekiz noktalı fan eğrisi.
+class CurveGraph(Gtk.DrawingArea):
+    """A draggable eight-point fan curve.
 
-    Kısıtlar çizim sırasında değil **sürükleme sırasında** uygulanır:
-    sıcaklık komşularını geçemez, duty azalamaz. Yani geçersiz bir eğri
-    hiç oluşmaz — `dogrula()` çağrılmadan da tutarlı kalır.
+    The constraints are enforced **while dragging**, not while drawing:
+    temperature cannot pass its neighbours, duty cannot decrease. So an invalid
+    curve never comes into being — it stays consistent without `validate()`.
 
-    Taralı bölge güvenlik kuralı: 70 °C üstünde (T−70)×1,2 asgari duty.
-    Oraya sürüklenen nokta bırakıldığında yukarı çekilir; kural yazma
-    yolunda zaten zorlanıyor, grafik sadece bunu **görünür** kılıyor.
+    The shaded region is the safety rule: above 70 °C the minimum duty is
+    (T−70)×1.2. A point dropped in there is pulled up when released; the rule
+    is already enforced on the write path, the graph only makes it **visible**.
     """
 
-    KENAR = (44, 12, 12, 28)   # sol, üst, sağ, alt
-    TUTMA_YARICAP = 22
+    MARGIN = (44, 12, 12, 28)   # left, top, right, bottom
+    GRAB_RADIUS = 22
 
-    def __init__(self, degisti):
+    def __init__(self, changed):
         super().__init__()
-        self.degisti = degisti
-        self.noktalar = [[0, 0] for _ in range(8)]
-        self._surukle = None
-        # Kullanıcı elledi mi. True ise periyodik yenileme ÜSTÜNE YAZMAZ —
-        # yoksa sürüklenen nokta 2 sn sonra eski yerine dönüyordu.
-        self.kirli = False
+        self.changed = changed
+        self.points = [[0, 0] for _ in range(8)]
+        self._drag = None
+        # Has the user touched it. If True the periodic refresh DOES NOT
+        # OVERWRITE — otherwise a dragged point snapped back after 2 s.
+        self.dirty = False
         self.set_content_height(230)
         self.set_hexpand(True)
-        self.set_draw_func(self._ciz)
-        j = Gtk.GestureDrag()
-        j.connect("drag-begin", self._basla)
-        j.connect("drag-update", self._guncelle)
-        j.connect("drag-end", lambda *_: self._bitir())
-        self.add_controller(j)
+        self.set_draw_func(self._draw)
+        g = Gtk.GestureDrag()
+        g.connect("drag-begin", self._begin)
+        g.connect("drag-update", self._update)
+        g.connect("drag-end", lambda *_: self._finish())
+        self.add_controller(g)
         self.set_cursor(Gdk.Cursor.new_from_name("crosshair", None))
 
-    # --- koordinat dönüşümü ---
-    def _alan(self, w, h):
-        sol, ust, sag, alt = self.KENAR
-        return sol, ust, w - sol - sag, h - ust - alt
+    # --- coordinate transform ---
+    def _area(self, w, h):
+        left, top, right, bottom = self.MARGIN
+        return left, top, w - left - right, h - top - bottom
 
     def _xy(self, t, y, w, h):
-        sol, ust, gen, yuk = self._alan(w, h)
-        return sol + gen * min(t, 100) / 100.0, ust + yuk * (1 - min(y, 100) / 100.0)
+        left, top, aw, ah = self._area(w, h)
+        return left + aw * min(t, 100) / 100.0, top + ah * (1 - min(y, 100) / 100.0)
 
     def _ty(self, px, py, w, h):
-        sol, ust, gen, yuk = self._alan(w, h)
-        t = max(0.0, min(100.0, (px - sol) / gen * 100.0))
-        y = max(0.0, min(100.0, (1 - (py - ust) / yuk) * 100.0))
+        left, top, aw, ah = self._area(w, h)
+        t = max(0.0, min(100.0, (px - left) / aw * 100.0))
+        y = max(0.0, min(100.0, (1 - (py - top) / ah) * 100.0))
         return t, y
 
-    # --- çizim ---
-    def _ciz(self, _alan, cr, w, h, *_):
+    # --- drawing ---
+    def _draw(self, _area, cr, w, h, *_):
         fg = self.get_color()
-        vurgu = Adw.StyleManager.get_default().get_accent_color_rgba()
-        sol, ust, gen, yuk = self._alan(w, h)
+        accent = Adw.StyleManager.get_default().get_accent_color_rgba()
+        left, top, aw, ah = self._area(w, h)
 
         cr.select_font_face("sans")
         cr.set_font_size(10)
 
-        # ızgara + eksen etiketleri
+        # grid + axis labels
         for i in range(0, 101, 20):
             x, _ = self._xy(i, 0, w, h)
             _, y = self._xy(0, i, w, h)
             cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.10)
             cr.set_line_width(1)
-            cr.move_to(x, ust); cr.line_to(x, ust + yuk)
-            cr.move_to(sol, y); cr.line_to(sol + gen, y)
+            cr.move_to(x, top); cr.line_to(x, top + ah)
+            cr.move_to(left, y); cr.line_to(left + aw, y)
             cr.stroke()
             cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.55)
-            cr.move_to(x - 8, ust + yuk + 16); cr.show_text(f"{i}°")
+            cr.move_to(x - 8, top + ah + 16); cr.show_text(f"{i}°")
             cr.move_to(4, y + 4); cr.show_text(f"{i}%")
 
-        # güvenlik bölgesi: 70 °C üstünde (T−70)×1,2 altı yasak
+        # safety zone: above 70 °C anything below (T−70)×1.2 is forbidden
         cr.set_source_rgba(0.9, 0.3, 0.2, 0.13)
         x70, _ = self._xy(70, 0, w, h)
-        cr.move_to(x70, ust + yuk)
+        cr.move_to(x70, top + ah)
         for t in range(70, 101, 2):
             cr.line_to(*self._xy(t, min(100, (t - 70) * 1.2), w, h))
-        cr.line_to(sol + gen, ust + yuk)
+        cr.line_to(left + aw, top + ah)
         cr.close_path(); cr.fill()
 
-        # eğri
-        cr.set_source_rgba(vurgu.red, vurgu.green, vurgu.blue, 0.95)
+        # curve
+        cr.set_source_rgba(accent.red, accent.green, accent.blue, 0.95)
         cr.set_line_width(2.5)
-        for i, (t, y) in enumerate(self.noktalar):
+        for i, (t, y) in enumerate(self.points):
             px, py = self._xy(t, y, w, h)
             cr.line_to(px, py) if i else cr.move_to(px, py)
         cr.stroke()
 
-        # noktalar
-        for i, (t, y) in enumerate(self.noktalar):
+        # points
+        for i, (t, y) in enumerate(self.points):
             px, py = self._xy(t, y, w, h)
-            r = 7 if self._surukle == i else 5
-            cr.set_source_rgba(vurgu.red, vurgu.green, vurgu.blue, 1)
+            r = 7 if self._drag == i else 5
+            cr.set_source_rgba(accent.red, accent.green, accent.blue, 1)
             cr.arc(px, py, r, 0, 6.2832); cr.fill()
             cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.9)
-            if self._surukle == i:
+            if self._drag == i:
                 cr.move_to(px + 10, py - 8)
-                cr.show_text(f"{int(t)}°C  %{int(y)}")
+                cr.show_text(f"{int(t)}°C  {int(y)}%")
 
-    # --- sürükleme ---
-    def _basla(self, jest, x, y):
+    # --- dragging ---
+    def _begin(self, gesture, x, y):
         w, h = self.get_width(), self.get_height()
-        en_yakin, en_iyi = None, self.TUTMA_YARICAP ** 2
-        for i, (t, yy) in enumerate(self.noktalar):
+        nearest, best = None, self.GRAB_RADIUS ** 2
+        for i, (t, yy) in enumerate(self.points):
             px, py = self._xy(t, yy, w, h)
             d = (px - x) ** 2 + (py - y) ** 2
-            if d < en_iyi:
-                en_yakin, en_iyi = i, d
-        self._surukle = en_yakin
-        self._baslangic = (x, y)
-        if en_yakin is not None:
-            self._tasi(x, y)
+            if d < best:
+                nearest, best = i, d
+        self._drag = nearest
+        self._start = (x, y)
+        if nearest is not None:
+            self._move(x, y)
 
-    def _guncelle(self, jest, dx, dy):
-        if self._surukle is None:
+    def _update(self, gesture, dx, dy):
+        if self._drag is None:
             return
-        self._tasi(self._baslangic[0] + dx, self._baslangic[1] + dy)
+        self._move(self._start[0] + dx, self._start[1] + dy)
 
-    def _tasi(self, px, py):
-        i = self._surukle
+    def _move(self, px, py):
+        i = self._drag
         t, y = self._ty(px, py, self.get_width(), self.get_height())
-        # Komşu kısıtları: sıcaklık artan, duty azalmayan.
-        alt_t = self.noktalar[i - 1][0] if i > 0 else 0
-        ust_t = self.noktalar[i + 1][0] if i < 7 else 100
-        alt_y = self.noktalar[i - 1][1] if i > 0 else 0
-        ust_y = self.noktalar[i + 1][1] if i < 7 else 100
-        self.noktalar[i] = [
-            int(max(alt_t, min(ust_t, round(t)))),
-            int(max(alt_y, min(ust_y, round(y)))),
+        # Neighbour constraints: temperature rising, duty non-decreasing.
+        min_t = self.points[i - 1][0] if i > 0 else 0
+        max_t = self.points[i + 1][0] if i < 7 else 100
+        min_y = self.points[i - 1][1] if i > 0 else 0
+        max_y = self.points[i + 1][1] if i < 7 else 100
+        self.points[i] = [
+            int(max(min_t, min(max_t, round(t)))),
+            int(max(min_y, min(max_y, round(y)))),
         ]
         self.queue_draw()
 
-    def _bitir(self):
-        # Güvenlik kuralını görünür kıl — yazma yolunda zaten zorlanıyor.
-        for i, (t, y) in enumerate(self.noktalar):
+    def _finish(self):
+        # Make the safety rule visible — it is already enforced on the write path.
+        for i, (t, y) in enumerate(self.points):
             if t > 70:
-                asgari = min(100, -(-int((t - 70) * 1.2)))
-                if y < asgari:
-                    self.noktalar[i][1] = asgari
-        for i in range(1, 8):   # zorlama sonrası monotonluğu koru
-            if self.noktalar[i][1] < self.noktalar[i - 1][1]:
-                self.noktalar[i][1] = self.noktalar[i - 1][1]
-        self._surukle = None
-        self.kirli = True
+                minimum = min(100, -(-int((t - 70) * 1.2)))
+                if y < minimum:
+                    self.points[i][1] = minimum
+        for i in range(1, 8):   # keep monotonicity after the clamp
+            if self.points[i][1] < self.points[i - 1][1]:
+                self.points[i][1] = self.points[i - 1][1]
+        self._drag = None
+        self.dirty = True
         self.queue_draw()
-        if self.degisti:
-            self.degisti()
+        if self.changed:
+            self.changed()
 
-    def ayarla(self, temp, yuzde, zorla=False):
-        """Dışarıdan değer yükle. `kirli` ise **yazmaz** — kaydedilmemiş
-        düzenlemeyi periyodik yenilemenin ezmesini engeller."""
-        if self.kirli and not zorla:
+    def set_points(self, temp, percent, force=False):
+        """Load values from outside. If `dirty` it **does not write** — this
+        keeps the periodic refresh from overwriting an unsaved edit."""
+        if self.dirty and not force:
             return
-        if len(temp) == 8 and len(yuzde) == 8:
-            self.noktalar = [[int(a), int(b)] for a, b in zip(temp, yuzde)]
-            self.kirli = False
+        if len(temp) == 8 and len(percent) == 8:
+            self.points = [[int(a), int(b)] for a, b in zip(temp, percent)]
+            self.dirty = False
             self.queue_draw()
 
-    def temp_dizesi(self):
-        return ",".join(str(t) for t, _ in self.noktalar)
+    def temp_string(self):
+        return ",".join(str(t) for t, _ in self.points)
 
-    def yuzde_dizesi(self):
-        return ",".join(str(y) for _, y in self.noktalar)
+    def percent_string(self):
+        return ",".join(str(y) for _, y in self.points)
 
 
-class Pencere(Adw.ApplicationWindow):
-    def __init__(self, uygulama):
-        super().__init__(application=uygulama, title="gu")
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="gu")
         self.set_default_size(560, 780)
-        self.veri = {}
-        self._guncelleniyor = False   # programatik set'te sinyal yutulsun
-        self._calisiyor = False       # yeniden giriş sigortası
+        self.data = {}
+        self._updating = False   # swallow signals during a programmatic set
+        self._running = False    # re-entrancy guard
 
         self.toast = Adw.ToastOverlay()
-        sayfa = Adw.PreferencesPage()
-        self.toast.set_child(sayfa)
+        page = Adw.PreferencesPage()
+        self.toast.set_child(page)
 
-        basliklar = Adw.ToolbarView()
-        ust = Adw.HeaderBar()
-        yenile_dugmesi = Gtk.Button(icon_name="view-refresh-symbolic")
-        yenile_dugmesi.set_tooltip_text("Yenile")
-        yenile_dugmesi.connect("clicked", lambda *_: self.yenile())
-        ust.pack_end(yenile_dugmesi)
-        basliklar.add_top_bar(ust)
-        basliklar.set_content(self.toast)
-        self.set_content(basliklar)
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        refresh_button = Gtk.Button(icon_name="view-refresh-symbolic")
+        refresh_button.set_tooltip_text("Refresh")
+        refresh_button.connect("clicked", lambda *_: self.refresh())
+        header.pack_end(refresh_button)
+        toolbar.add_top_bar(header)
+        toolbar.set_content(self.toast)
+        self.set_content(toolbar)
 
-        sayfa.add(self._grup_durum())
-        sayfa.add(self._grup_profil())
-        sayfa.add(self._grup_ekran())
-        sayfa.add(self._grup_aura())
-        sayfa.add(self._grup_fan())
-        sayfa.add(self._grup_kurallar())
-        sayfa.add(self._grup_kisayol())
+        page.add(self._group_status())
+        page.add(self._group_profile())
+        page.add(self._group_display())
+        page.add(self._group_gpu())
+        page.add(self._group_aura())
+        page.add(self._group_fan())
+        page.add(self._group_rules())
+        page.add(self._group_shortcut())
 
-        self.yenile()
-        GLib.timeout_add(YENILEME_MS, self._tik)
+        self.refresh()
+        GLib.timeout_add(REFRESH_MS, self._tick)
 
-    # ------------------------------------------------------------ bölümler
-    def _grup_durum(self):
-        g = Adw.PreferencesGroup(title="Durum")
-        self.r_kaynak = Adw.ActionRow(title="Güç kaynağı", subtitle="…")
-        self.r_pil = Adw.ActionRow(title="Pil", subtitle="…")
-        self.r_termal = Adw.ActionRow(title="Sıcaklık ve fanlar", subtitle="…")
+    # ------------------------------------------------------------ sections
+    def _group_status(self):
+        g = Adw.PreferencesGroup(title="Status")
+        self.r_source = Adw.ActionRow(title="Power source", subtitle="…")
+        self.r_battery = Adw.ActionRow(title="Battery", subtitle="…")
+        self.r_thermal = Adw.ActionRow(title="Temperature and fans", subtitle="…")
         self.r_gpu = Adw.ActionRow(title="dGPU", subtitle="…")
         self.r_gpu.set_tooltip_text(
-            "Sıcaklık gösterilmiyor: hwmon'da nvidia sensörü yok, "
-            "NVML okuması kartı uykudan uyandırır."
+            "No temperature is shown: hwmon has no nvidia sensor, "
+            "and an NVML read wakes the card from sleep."
         )
-        for r in (self.r_kaynak, self.r_pil, self.r_termal, self.r_gpu):
+        for r in (self.r_source, self.r_battery, self.r_thermal, self.r_gpu):
             g.add(r)
         return g
 
-    def _grup_profil(self):
+    def _group_profile(self):
         g = Adw.PreferencesGroup(
-            title="Güç profili",
-            description="Yazımdan sonra etki throttle_thermal_policy ile doğrulanır.",
+            title="Power profile",
+            description="After the write the effect is confirmed with throttle_thermal_policy.",
         )
-        self.c_profil = Adw.ComboRow(title="Profil")
-        self.c_profil.set_model(
-            Gtk.StringList.new([PROFIL_ADLARI[p] for p in ("quiet", "balanced", "performance")])
+        self.c_profile = Adw.ComboRow(title="Profile")
+        self.c_profile.set_model(
+            Gtk.StringList.new([PROFILE_LABELS[p] for p in ("quiet", "balanced", "performance")])
         )
-        self.c_profil.connect("notify::selected", self._profil_secildi)
-        g.add(self.c_profil)
-        self.r_profil_detay = Adw.ActionRow(title="Alt katman", subtitle="…")
-        g.add(self.r_profil_detay)
+        self.c_profile.connect("notify::selected", self._profile_selected)
+        g.add(self.c_profile)
+        self.r_profile_detail = Adw.ActionRow(title="Underlying layer", subtitle="…")
+        g.add(self.r_profile_detail)
         return g
 
-    def _grup_ekran(self):
-        g = Adw.PreferencesGroup(title="Ekran")
-        self.c_hz = Adw.ComboRow(title="Tazeleme hızı")
-        self.c_hz.connect("notify::selected", self._hz_secildi)
+    def _group_display(self):
+        g = Adw.PreferencesGroup(title="Display")
+        self.c_hz = Adw.ComboRow(title="Refresh rate")
+        self.c_hz.connect("notify::selected", self._hz_selected)
         g.add(self.c_hz)
-        self.r_ekran_detay = Adw.ActionRow(title="Arka uç", subtitle="…")
-        g.add(self.r_ekran_detay)
+        self.r_display_detail = Adw.ActionRow(title="Backend", subtitle="…")
+        g.add(self.r_display_detail)
         return g
 
-    def _grup_aura(self):
-        g = Adw.PreferencesGroup(title="Klavye aydınlatma")
-        self.c_aura = Adw.ComboRow(title="Efekt")
-        self.c_aura.connect("notify::selected", self._aura_secildi)
+    def _group_gpu(self):
+        g = Adw.PreferencesGroup(
+            title="Graphics card",
+            description="The mode change goes through supergfxd; a log out or a reboot may be required.",
+        )
+        self.c_gpu = Adw.ComboRow(title="Mode")
+        self.c_gpu.connect("notify::selected", self._gpu_selected)
+        g.add(self.c_gpu)
+        self.r_gpu_detail = Adw.ActionRow(title="Status", subtitle="…")
+        g.add(self.r_gpu_detail)
+        return g
+
+    def _group_aura(self):
+        g = Adw.PreferencesGroup(title="Keyboard backlight")
+        self.c_aura = Adw.ComboRow(title="Effect")
+        self.c_aura.connect("notify::selected", self._aura_selected)
         g.add(self.c_aura)
 
-        self.r_renk1, self.b_renk1 = self._renk_satiri("Renk", self._renk1_secildi)
-        self.r_renk2, self.b_renk2 = self._renk_satiri(
-            "İkinci renk", self._renk2_secildi, "Yalnız Nefes ve Yıldız efektlerinde kullanılır"
+        self.r_color1, self.b_color1 = self._color_row("Color", self._color1_selected)
+        self.r_color2, self.b_color2 = self._color_row(
+            "Second color", self._color2_selected, "Only used by the Breathe and Star effects"
         )
-        g.add(self.r_renk1)
-        g.add(self.r_renk2)
+        g.add(self.r_color1)
+        g.add(self.r_color2)
 
-        self.c_hiz = Adw.ComboRow(title="Hız")
-        self.c_hiz.set_model(Gtk.StringList.new(["Yavaş", "Orta", "Hızlı"]))
-        self.c_hiz.connect("notify::selected", self._hiz_secildi)
-        g.add(self.c_hiz)
+        self.c_speed = Adw.ComboRow(title="Speed")
+        self.c_speed.set_model(Gtk.StringList.new(["Slow", "Medium", "Fast"]))
+        self.c_speed.connect("notify::selected", self._speed_selected)
+        g.add(self.c_speed)
 
-        self.c_parlaklik = Adw.ComboRow(title="Parlaklık")
-        self.c_parlaklik.set_model(Gtk.StringList.new(["Kapalı", "Düşük", "Orta", "Yüksek"]))
-        self.c_parlaklik.connect("notify::selected", self._parlaklik_secildi)
-        g.add(self.c_parlaklik)
+        self.c_brightness = Adw.ComboRow(title="Brightness")
+        self.c_brightness.set_model(Gtk.StringList.new(["Off", "Low", "Medium", "High"]))
+        self.c_brightness.connect("notify::selected", self._brightness_selected)
+        g.add(self.c_brightness)
         return g
 
-    def _renk_satiri(self, baslik, geri_cagirim, alt=None):
-        satir = Adw.ActionRow(title=baslik)
-        if alt:
-            satir.set_subtitle(alt)
-        dugme = Gtk.ColorDialogButton(valign=Gtk.Align.CENTER)
-        dugme.set_dialog(Gtk.ColorDialog(with_alpha=False))
-        dugme.connect("notify::rgba", geri_cagirim)
-        satir.add_suffix(dugme)
-        satir.set_activatable_widget(dugme)
-        return satir, dugme
+    def _color_row(self, title, callback, subtitle=None):
+        row = Adw.ActionRow(title=title)
+        if subtitle:
+            row.set_subtitle(subtitle)
+        button = Gtk.ColorDialogButton(valign=Gtk.Align.CENTER)
+        button.set_dialog(Gtk.ColorDialog(with_alpha=False))
+        button.connect("notify::rgba", callback)
+        row.add_suffix(button)
+        row.set_activatable_widget(button)
+        return row, button
 
-    def _grup_fan(self):
+    def _group_fan(self):
         g = Adw.PreferencesGroup(
-            title="Fan eğrileri",
+            title="Fan curves",
             description=(
-                "Sekiz nokta, sıcaklık ve duty. 70 °C üstünde (T−70)×1,2 asgari "
-                "duty kuralı yazma yolunda zorlanır — düşük değer girsen de "
-                "güvenli tarafa çekilir."
+                "Eight points, temperature and duty. Above 70 °C the (T−70)×1.2 "
+                "minimum-duty rule is enforced on the write path — even if you "
+                "enter a lower value it is pulled to the safe side."
             ),
         )
-        self.c_fan_kip = Adw.ComboRow(title="Kip")
-        self.c_fan_kip.set_model(
-            Gtk.StringList.new(["Otomatik — profile göre", "Manuel — profilden bağımsız"])
+        self.c_fan_mode = Adw.ComboRow(title="Mode")
+        self.c_fan_mode.set_model(
+            Gtk.StringList.new(["Automatic — follows the profile", "Manual — independent of the profile"])
         )
-        self.c_fan_kip.connect("notify::selected", self._fan_kip_secildi)
-        g.add(self.c_fan_kip)
+        self.c_fan_mode.connect("notify::selected", self._fan_mode_selected)
+        g.add(self.c_fan_mode)
 
-        self.r_fan_durum = Adw.ActionRow(title="Durum", subtitle="…")
-        g.add(self.r_fan_durum)
+        self.r_fan_status = Adw.ActionRow(title="Status", subtitle="…")
+        g.add(self.r_fan_status)
 
         self.fan_widget = {}
-        for kume in KUME_SIRA:
-            genisleyen = Adw.ExpanderRow(title=kume)
+        for curve_set in SET_ORDER:
+            expander = Adw.ExpanderRow(title=curve_set)
             c_fan = Adw.ComboRow(title="Fan")
             c_fan.set_model(Gtk.StringList.new(["CPU", "GPU"]))
-            c_fan.connect("notify::selected", self._fan_secildi, kume)
-            genisleyen.add_row(c_fan)
+            c_fan.connect("notify::selected", self._fan_selected, curve_set)
+            expander.add_row(c_fan)
 
-            grafik = EgriGrafigi(self._fan_grafik_degisti)
-            grafik_satiri = Adw.PreferencesRow(activatable=False, selectable=False)
-            kutu_g = Gtk.Box(margin_start=6, margin_end=6, margin_top=6, margin_bottom=6)
-            kutu_g.append(grafik)
-            grafik_satiri.set_child(kutu_g)
-            genisleyen.add_row(grafik_satiri)
+            graph = CurveGraph(self._fan_graph_changed)
+            graph_row = Adw.PreferencesRow(activatable=False, selectable=False)
+            graph_box = Gtk.Box(margin_start=6, margin_end=6, margin_top=6, margin_bottom=6)
+            graph_box.append(graph)
+            graph_row.set_child(graph_box)
+            expander.add_row(graph_row)
 
-            ipucu = Adw.ActionRow(
-                title="Noktaları sürükleyerek değiştir",
-                subtitle="Kırmızı bölge güvenlik kuralı — oraya bırakılan nokta yukarı çekilir",
+            hint = Adw.ActionRow(
+                title="Drag the points to change them",
+                subtitle="The red zone is the safety rule — a point dropped there is pulled up",
             )
-            genisleyen.add_row(ipucu)
+            expander.add_row(hint)
 
-            kutu = Gtk.Box(spacing=8, margin_top=8, margin_bottom=8, halign=Gtk.Align.END)
-            b_sifirla = Gtk.Button(label="Varsayılana dön")
-            b_sifirla.connect("clicked", self._fan_sifirla, kume)
-            b_kaydet = Gtk.Button(label="Kaydet ve uygula")
-            b_kaydet.add_css_class("suggested-action")
-            b_kaydet.connect("clicked", self._fan_kaydet, kume)
-            kutu.append(b_sifirla)
-            kutu.append(b_kaydet)
-            dugme_satiri = Adw.PreferencesRow(activatable=False, selectable=False)
-            dugme_satiri.set_child(kutu)
-            genisleyen.add_row(dugme_satiri)
+            box = Gtk.Box(spacing=8, margin_top=8, margin_bottom=8, halign=Gtk.Align.END)
+            b_reset = Gtk.Button(label="Restore default")
+            b_reset.connect("clicked", self._fan_reset, curve_set)
+            b_save = Gtk.Button(label="Save and apply")
+            b_save.add_css_class("suggested-action")
+            b_save.connect("clicked", self._fan_save, curve_set)
+            box.append(b_reset)
+            box.append(b_save)
+            button_row = Adw.PreferencesRow(activatable=False, selectable=False)
+            button_row.set_child(box)
+            expander.add_row(button_row)
 
-            g.add(genisleyen)
-            self.fan_widget[kume] = {
-                "satir": genisleyen,
+            g.add(expander)
+            self.fan_widget[curve_set] = {
+                "row": expander,
                 "fan": c_fan,
-                "grafik": grafik,
+                "graph": graph,
             }
         return g
 
-    def _grup_kurallar(self):
+    def _group_rules(self):
         g = Adw.PreferencesGroup(
-            title="Otomasyon kuralları",
+            title="Automation rules",
             description=(
-                "Güç kaynağı değiştiğinde ne yapılacağı. "
-                "“Sessizken” satırı yalnız Sessiz profildeyken geçerlidir."
+                "What to do when the power source changes. "
+                "The “In Quiet” row applies only while the Quiet profile is active."
             ),
         )
-        self.kural_widget = {}
-        for kaynak, ad in KAYNAK_ADLARI.items():
-            genisleyen = Adw.ExpanderRow(title=ad)
-            c_hz = Adw.ComboRow(title="Tazeleme hızı")
-            c_hzs = Adw.ComboRow(title="Sessizken tazeleme hızı")
-            c_prof = Adw.ComboRow(title="Profil")
-            c_prof.set_model(Gtk.StringList.new(PROFIL_SECENEK_ETIKET))
-            c_hz.connect("notify::selected", self._kural_hz_secildi, kaynak, "hz")
-            c_hzs.connect("notify::selected", self._kural_hz_secildi, kaynak, "hz_sessiz")
-            c_prof.connect("notify::selected", self._kural_profil_secildi, kaynak)
-            for r in (c_hz, c_hzs, c_prof):
-                genisleyen.add_row(r)
-            g.add(genisleyen)
-            self.kural_widget[kaynak] = {
-                "satir": genisleyen,
+        self.rule_widget = {}
+        for source, name in SOURCE_LABELS.items():
+            expander = Adw.ExpanderRow(title=name)
+            c_hz = Adw.ComboRow(title="Refresh rate")
+            c_hz_quiet = Adw.ComboRow(title="Refresh rate in Quiet")
+            c_prof = Adw.ComboRow(title="Profile")
+            c_prof.set_model(Gtk.StringList.new(PROFILE_OPTION_LABELS))
+            c_hz.connect("notify::selected", self._rule_hz_selected, source, "hz")
+            c_hz_quiet.connect("notify::selected", self._rule_hz_selected, source, "hz_quiet")
+            c_prof.connect("notify::selected", self._rule_profile_selected, source)
+            for r in (c_hz, c_hz_quiet, c_prof):
+                expander.add_row(r)
+            g.add(expander)
+            self.rule_widget[source] = {
+                "row": expander,
                 "hz": c_hz,
-                "hz_sessiz": c_hzs,
-                "profil": c_prof,
-                "hz_degerler": [],
-                "hz_sessiz_degerler": [],
+                "hz_quiet": c_hz_quiet,
+                "profile": c_prof,
+                "hz_values": [],
+                "hz_quiet_values": [],
             }
 
-        kutu = Gtk.Box(spacing=8, margin_top=8, halign=Gtk.Align.END)
-        b_sifirla = Gtk.Button(label="Varsayılanlara dön")
-        b_sifirla.connect("clicked", self._kural_sifirla)
-        b_unut = Gtk.Button(label="Hatırlananları unut")
-        b_unut.set_tooltip_text(
-            "Her kaynak için öğrenilmiş profil tercihini siler. "
-            "Yanlış öğrenme olduysa buradan temizlenir."
+        box = Gtk.Box(spacing=8, margin_top=8, halign=Gtk.Align.END)
+        b_reset = Gtk.Button(label="Restore defaults")
+        b_reset.connect("clicked", self._rule_reset)
+        b_forget = Gtk.Button(label="Forget remembered")
+        b_forget.set_tooltip_text(
+            "Deletes the learned profile preference for every source. "
+            "If it learned the wrong thing, clear it here."
         )
-        b_unut.connect("clicked", self._hatirlananlari_unut)
-        kutu.append(b_unut)
-        kutu.append(b_sifirla)
-        satir = Adw.PreferencesRow(activatable=False, selectable=False)
-        satir.set_child(kutu)
-        g.add(satir)
+        b_forget.connect("clicked", self._forget_remembered)
+        box.append(b_forget)
+        box.append(b_reset)
+        row = Adw.PreferencesRow(activatable=False, selectable=False)
+        row.set_child(box)
+        g.add(row)
         return g
 
-    def _grup_kisayol(self):
-        g = Adw.PreferencesGroup(title="Donanım tuşları")
-        self.r_rog = Adw.ActionRow(title="ROG tuşu", subtitle="…")
+    def _group_shortcut(self):
+        g = Adw.PreferencesGroup(title="Hardware keys")
+        self.r_rog = Adw.ActionRow(title="ROG key", subtitle="…")
         self.r_fnf4 = Adw.ActionRow(title="Fn+F4", subtitle="…")
-        b = Gtk.Button(label="Kur", valign=Gtk.Align.CENTER)
-        b.connect("clicked", self._kisayol_kur)
-        self.b_kisayol = b
+        b = Gtk.Button(label="Install", valign=Gtk.Align.CENTER)
+        b.connect("clicked", self._shortcut_install)
+        self.b_shortcut = b
         self.r_rog.add_suffix(b)
         g.add(self.r_rog)
         g.add(self.r_fnf4)
         return g
 
     @staticmethod
-    def _model_ayarla(combo, etiketler):
-        """Modeli **yalnız içerik değiştiyse** yeniden kur.
+    def _set_model(combo, labels):
+        """Rebuild the model **only if the contents changed**.
 
-        Her yenilemede `set_model` çağırmak seçimi 0'a düşürüyor ve
-        `notify::selected` sinyalini guard bayrağı bırakıldıktan *sonra*
-        ateşliyor — bu da komut → yenile → sıfırla → komut sonsuz döngüsü
-        üretiyordu (Sabit'ten Nefes'e geçince uygulama kilitleniyordu).
+        Calling `set_model` on every refresh dropped the selection to 0 and
+        fired `notify::selected` *after* the guard flag was released — which
+        produced an endless command → refresh → reset → command loop (the app
+        locked up when switching from Static to Breathe).
         """
         m = combo.get_model()
-        mevcut = [m.get_string(i) for i in range(m.get_n_items())] if m else []
-        if mevcut != list(etiketler):
-            combo.set_model(Gtk.StringList.new(list(etiketler)))
+        existing = [m.get_string(i) for i in range(m.get_n_items())] if m else []
+        if existing != list(labels):
+            combo.set_model(Gtk.StringList.new(list(labels)))
             return True
         return False
 
-    # ------------------------------------------------------------ yenileme
-    def _tik(self):
-        self.yenile()
+    # ------------------------------------------------------------ refresh
+    def _tick(self):
+        self.refresh()
         return GLib.SOURCE_CONTINUE
 
-    def yenile(self):
-        tamam, d = gu("json", json_cikti=True)
-        if not tamam:
-            self.r_kaynak.set_subtitle(f"gu çalıştırılamadı: {d}")
+    def refresh(self):
+        ok, d = gu("json", json_output=True)
+        if not ok:
+            self.r_source.set_subtitle(f"could not run gu: {d}")
             return
-        self.veri = d
-        self._guncelleniyor = True
+        self.data = d
+        self._updating = True
         try:
-            self._yenile_durum(d)
-            self._yenile_profil(d)
-            self._yenile_ekran(d)
-            self._yenile_aura(d)
-            self._yenile_fan(d)
-            self._yenile_kurallar(d)
-            self._yenile_kisayol(d)
+            self._refresh_status(d)
+            self._refresh_profile(d)
+            self._refresh_display(d)
+            self._refresh_gpu(d)
+            self._refresh_aura(d)
+            self._refresh_fan(d)
+            self._refresh_rules(d)
+            self._refresh_shortcut(d)
         finally:
-            self._guncelleniyor = False
+            self._updating = False
 
-    def _yenile_durum(self, d):
-        g = d["guc"]
+    def _refresh_status(self, d):
+        g = d["power"]
         watt = g.get("watt")
-        ek = "" if g["turbo_serbest"] else "  ·  turbo bu kaynakta anlamlı değil"
-        self.r_kaynak.set_subtitle(g["kaynak_insan"] + ek)
+        extra = "" if g["turbo_allowed"] else "  ·  turbo is meaningless on this source"
+        self.r_source.set_subtitle(g["source_label"] + extra)
 
-        p = g["pil"]
-        parcalar = []
-        if p.get("yuzde") is not None:
-            parcalar.append(f"%{p['yuzde']}")
+        p = g["battery"]
+        parts = []
+        if p.get("percent") is not None:
+            parts.append(f"{p['percent']}%")
         if p.get("watt") is not None:
-            yon = "besleme" if g["ac"] else "deşarj"
-            parcalar.append(f"{p['watt']:.1f} W {yon}")
-        if p.get("saglik") is not None:
-            parcalar.append(f"sağlık %{p['saglik']:.0f}")
-        if p.get("sarj_siniri") is not None:
-            parcalar.append(f"şarj sınırı %{p['sarj_siniri']}")
-        self.r_pil.set_subtitle(" · ".join(parcalar) or "okunamadı")
+            direction = "supply" if g["ac"] else "discharge"
+            parts.append(f"{p['watt']:.1f} W {direction}")
+        if p.get("health") is not None:
+            parts.append(f"health {p['health']:.0f}%")
+        if p.get("charge_limit") is not None:
+            parts.append(f"charge limit {p['charge_limit']}%")
+        self.r_battery.set_subtitle(" · ".join(parts) or "could not be read")
 
-        t = d["termal"]
+        t = d["thermal"]
         tp = []
         if t.get("pkg_temp") is not None:
             tp.append(f"{t['pkg_temp']:.0f} °C")
@@ -529,255 +531,356 @@ class Pencere(Adw.ApplicationWindow):
             tp.append(f"CPU {t['cpu_fan']} rpm")
         if t.get("gpu_fan") is not None:
             tp.append(f"GPU {t['gpu_fan']} rpm")
-        egri = t.get("ozel_egri")
+        curve = t.get("custom_curve")
         tp.append(
-            "özel eğri açık" if egri else ("firmware eğrisi" if egri is False else "eğri okunamadı")
+            "custom curve on" if curve else ("firmware curve" if curve is False else "curve could not be read")
         )
-        self.r_termal.set_subtitle(" · ".join(tp))
+        self.r_thermal.set_subtitle(" · ".join(tp))
 
         self.r_gpu.set_subtitle(
-            f"{d['gpu'].get('dgpu_durum') or 'bulunamadı'} · sıcaklık gösterilmiyor"
+            f"{d['gpu'].get('dgpu_status') or 'not found'} · no temperature shown"
         )
         _ = watt
 
-    def _yenile_profil(self, d):
-        p = d["profil"]
-        sirali = ["quiet", "balanced", "performance"]
-        if p["etkin"] in sirali:
-            self.c_profil.set_selected(sirali.index(p["etkin"]))
-        alt = [f"ttp={p['ttp']}", f"EPP {p.get('epp') or '-'}", f"ppd {p.get('ppd') or '-'}"]
-        if p.get("sysfs") and p.get("sysfs") != p.get("etkin"):
-            alt.append("⚠ asus-wmi sapması")
-        self.r_profil_detay.set_subtitle(" · ".join(alt))
+    def _refresh_profile(self, d):
+        p = d["profile"]
+        ordered = ["quiet", "balanced", "performance"]
+        if p["active"] in ordered:
+            self.c_profile.set_selected(ordered.index(p["active"]))
+        parts = [f"ttp={p['ttp']}", f"EPP {p.get('epp') or '-'}", f"ppd {p.get('ppd') or '-'}"]
+        if p.get("sysfs") and p.get("sysfs") != p.get("active"):
+            parts.append("⚠ asus-wmi drift")
+        self.r_profile_detail.set_subtitle(" · ".join(parts))
 
-    def _yenile_ekran(self, d):
-        e = d["ekran"]
-        if not e.get("var"):
+    def _refresh_display(self, d):
+        e = d["display"]
+        if not e.get("present"):
             self.c_hz.set_sensitive(False)
-            self.r_ekran_detay.set_subtitle("arka uç bulunamadı")
+            self.r_display_detail.set_subtitle("no backend found")
             return
-        kipler = e.get("kipler") or []
-        self.hz_degerler = [k["mhz"] for k in kipler]
-        self._model_ayarla(self.c_hz, [f"{k['hz']:.3f} Hz" for k in kipler])
-        simdi = e.get("simdiki_mhz")
-        if simdi in self.hz_degerler:
-            self.c_hz.set_selected(self.hz_degerler.index(simdi))
-        dogr = "doğrulanmış" if e.get("dogrulanmis") else "KÖR — canlı test edilmedi"
-        vrr = "  ·  VRR açık" if e.get("vrr") else ""
-        self.r_ekran_detay.set_subtitle(f"{e.get('arka_uc')} ({dogr}){vrr}")
+        modes = e.get("modes") or []
+        self.hz_values = [k["mhz"] for k in modes]
+        self._set_model(self.c_hz, [f"{k['hz']:.3f} Hz" for k in modes])
+        current = e.get("current_mhz")
+        if current in self.hz_values:
+            self.c_hz.set_selected(self.hz_values.index(current))
+        verified = "verified" if e.get("verified") else "BLIND — not live-tested"
+        vrr = "  ·  VRR on" if e.get("vrr") else ""
+        self.r_display_detail.set_subtitle(f"{e.get('backend')} ({verified}){vrr}")
 
-    def _yenile_aura(self, d):
+    def _refresh_gpu(self, d):
+        g = d.get("gpu") or {}
+        if not g.get("supergfxd"):
+            self.c_gpu.set_sensitive(False)
+            self.r_gpu_detail.set_subtitle("supergfxd is not running — the mode cannot be changed")
+            return
+        self.gpu_values = [m["name"] for m in (g.get("supported") or [])]
+        labels = [
+            m["label"] + ("  ⚠" if m.get("risky") else "")
+            for m in (g.get("supported") or [])
+        ]
+        self._set_model(self.c_gpu, labels)
+        if g.get("mode") in self.gpu_values:
+            self.c_gpu.set_selected(self.gpu_values.index(g["mode"]))
+        self.c_gpu.set_subtitle(g.get("description") or "")
+
+        parts = [f"dGPU {g.get('dgpu_status') or '?'}"]
+        if g.get("pending"):
+            parts.append(f"⏳ pending: {g['pending']} — {g.get('pending_action') or ''}")
+        if g.get("version"):
+            parts.append(f"supergfxd {g['version']}")
+        self.r_gpu_detail.set_subtitle(" · ".join(parts))
+
+    def _gpu_selected(self, row, _p):
+        if self._updating:
+            return
+        i = row.get_selected()
+        values = getattr(self, "gpu_values", [])
+        if not (0 <= i < len(values)):
+            return
+        new_mode = values[i]
+        if new_mode == (self.data.get("gpu") or {}).get("mode"):
+            return
+        risky = next(
+            (m.get("risky") for m in ((self.data.get("gpu") or {}).get("supported") or [])
+             if m["name"] == new_mode), False
+        )
+        if risky:
+            self._gpu_confirm(new_mode, ["--confirm"])
+            return
+        if new_mode == "integrated":
+            # supergfxd waits 30 s for a log out when switching to Integrated;
+            # if the user does not know that, the app looks "frozen" (measured).
+            self._gpu_confirm(
+                new_mode, [],
+                title="Switch to Integrated mode?",
+                body=(
+                    "The dGPU will be shut down completely. supergfxd waits 30 "
+                    "seconds for you to log out; if you do not, it reverts the change.\n\n"
+                    "After you confirm, log out and back in."
+                ),
+                button="Switch and log out",
+                destructive=False,
+            )
+            return
+        self._run("gpu", new_mode)
+
+    def _gpu_confirm(self, mode, extra, title=None, body=None, button=None, destructive=True):
+        d = Adw.AlertDialog(
+            heading=title or "Switch to MUX mode?",
+            body=body or (
+                "MUX was tried on this machine and the screen stayed dark. Recovery "
+                "may be hard because it needs a screen. A reboot is required."
+            ),
+        )
+        d.add_response("cancel", "Cancel")
+        d.add_response("continue", button or "Switch anyway")
+        if destructive:
+            d.set_response_appearance("continue", Adw.ResponseAppearance.DESTRUCTIVE)
+        d.set_default_response("cancel")
+        d.connect(
+            "response",
+            lambda _d, r: self._run("gpu", mode, *extra) if r == "continue" else self.refresh(),
+        )
+        d.present(self)
+
+    def _refresh_aura(self, d):
         a = d["aura"]
-        if not a.get("var"):
+        if not a.get("present"):
             self.c_aura.set_sensitive(False)
-            self.c_aura.set_subtitle("asusd Aura nesnesi yok")
+            self.c_aura.set_subtitle("no asusd Aura object")
             return
-        modlar = a.get("modlar") or []
-        self.aura_degerler = [m["no"] for m in modlar]
-        self._model_ayarla(self.c_aura, [m["ad"] for m in modlar])
-        if a.get("mod") in self.aura_degerler:
-            self.c_aura.set_selected(self.aura_degerler.index(a["mod"]))
+        modes = a.get("modes") or []
+        self.aura_values = [m["num"] for m in modes]
+        self._set_model(self.c_aura, [m["name"] for m in modes])
+        if a.get("mode") in self.aura_values:
+            self.c_aura.set_selected(self.aura_values.index(a["mode"]))
 
-        for dugme, anahtar in ((self.b_renk1, "renk1"), (self.b_renk2, "renk2")):
-            h = a.get(anahtar)
+        for button, key in ((self.b_color1, "color1"), (self.b_color2, "color2")):
+            h = a.get(key)
             if h:
                 rgba = Gdk.RGBA()
                 if rgba.parse("#" + h):
-                    dugme.set_rgba(rgba)
+                    button.set_rgba(rgba)
 
-        # Efekte göre alakasız denetimleri kapat — gizlemek yerine pasifleştir ki
-        # kullanıcı neden kullanılamadığını görebilsin.
-        iki = bool(a.get("iki_renkli"))
-        self.r_renk2.set_sensitive(iki)
-        self.r_renk2.set_subtitle(
-            "" if iki else "Bu efekt tek renkli — kullanılmıyor"
+        # Disable controls that are irrelevant for the effect — grey them out
+        # instead of hiding them so the user can see why they are unavailable.
+        two_color = bool(a.get("two_color"))
+        self.r_color2.set_sensitive(two_color)
+        self.r_color2.set_subtitle(
+            "" if two_color else "This effect is single-color — unused"
         )
-        hizli = bool(a.get("hizli"))
-        self.c_hiz.set_sensitive(hizli)
-        hizlar = a.get("hizlar") or ["Low", "Med", "High"]
-        if a.get("hiz") in hizlar:
-            self.c_hiz.set_selected(hizlar.index(a["hiz"]))
-        self.aura_hizlar = hizlar
+        uses_speed = bool(a.get("uses_speed"))
+        self.c_speed.set_sensitive(uses_speed)
+        speeds = a.get("speeds") or ["Low", "Med", "High"]
+        if a.get("speed") in speeds:
+            self.c_speed.set_selected(speeds.index(a["speed"]))
+        self.aura_speeds = speeds
 
-        p = a.get("parlaklik")
+        p = a.get("brightness")
         if p is not None and 0 <= p <= 3:
-            self.c_parlaklik.set_selected(p)
+            self.c_brightness.set_selected(p)
 
-    def _hz_secenekleri(self, ozel_yok=False):
-        """Kural açılır listeleri için Hz seçenekleri: (etiket, değer) çiftleri."""
-        secenekler = [("Azami (değiştirme)", "azami"), ("Dokunma", "dokunma")]
-        if ozel_yok:
-            secenekler.insert(1, ("Yok — normal hızı kullan", "yok"))
-        for k in (self.veri.get("ekran", {}).get("kipler") or []):
-            secenekler.append((f"{k['hz']:.0f} Hz", str(k["mhz"])))
-        return secenekler
+    def _hz_options(self, allow_none=False):
+        """Hz choices for the rule drop-downs: (label, value) pairs."""
+        options = [("Max (do not change)", "max"), ("Leave", "leave")]
+        if allow_none:
+            options.insert(1, ("None — use the normal rate", "none"))
+        for k in (self.data.get("display", {}).get("modes") or []):
+            options.append((f"{k['hz']:.0f} Hz", str(k["mhz"])))
+        return options
 
-    def _yenile_fan(self, d):
+    def _refresh_fan(self, d):
         f = d.get("fan") or {}
-        self.c_fan_kip.set_selected(1 if f.get("manuel") else 0)
+        self.c_fan_mode.set_selected(1 if f.get("manual") else 0)
 
-        if not f.get("gud_acik"):
-            self.r_fan_durum.set_subtitle(
-                "gud fan yönetimi KAPALI — sudo touch /etc/gu/fan-egrisi"
+        if not f.get("gud_enabled"):
+            self.r_fan_status.set_subtitle(
+                "gud fan management is OFF — sudo touch /etc/gu/fan-curve"
             )
         else:
-            acik = f.get("cpu_acik")
-            self.r_fan_durum.set_subtitle(
-                "etkin küme: %s · özel eğri %s"
+            enabled = f.get("cpu_enabled")
+            self.r_fan_status.set_subtitle(
+                "active set: %s · custom curve %s"
                 % (
-                    (f.get("kumeler", {}).get(f.get("etkin_kume"), {}) or {}).get("ad", "?"),
-                    "açık" if acik else ("kapalı" if acik is False else "?"),
+                    (f.get("sets", {}).get(f.get("active_set"), {}) or {}).get("name", "?"),
+                    "on" if enabled else ("off" if enabled is False else "?"),
                 )
             )
 
-        for kume, w in self.fan_widget.items():
-            k = (f.get("kumeler") or {}).get(kume) or {}
-            w["satir"].set_title(k.get("ad", kume))
-            etkin = kume == f.get("etkin_kume")
-            alt = "◀ şu an uygulanıyor" if etkin else ""
-            if w["grafik"].kirli:
-                alt = ("● kaydedilmedi" + ("  ·  " + alt if alt else ""))
-            w["satir"].set_subtitle(alt)
-            fan_ad = "cpu" if w["fan"].get_selected() == 0 else "gpu"
-            e = (k.get("fanlar") or {}).get(fan_ad) or {}
-            # Sürükleme sırasında VE kaydedilmemiş değişiklik varken üstüne yazma.
-            w["grafik"].ayarla(e.get("temp") or [], e.get("yuzde") or [])
+        for curve_set, w in self.fan_widget.items():
+            k = (f.get("sets") or {}).get(curve_set) or {}
+            w["row"].set_title(k.get("name", curve_set))
+            active = curve_set == f.get("active_set")
+            subtitle = "◀ applied right now" if active else ""
+            if w["graph"].dirty:
+                subtitle = ("● unsaved" + ("  ·  " + subtitle if subtitle else ""))
+            w["row"].set_subtitle(subtitle)
+            fan_name = "cpu" if w["fan"].get_selected() == 0 else "gpu"
+            e = (k.get("fans") or {}).get(fan_name) or {}
+            # Do not overwrite during a drag OR while there is an unsaved change.
+            w["graph"].set_points(e.get("temp") or [], e.get("percent") or [])
 
-    def _fan_kip_secildi(self, satir, _p):
-        if self._guncelleniyor:
+    def _fan_mode_selected(self, row, _p):
+        if self._updating:
             return
-        istenen = satir.get_selected() == 1
-        if istenen == ((self.veri.get("fan") or {}).get("manuel")):
+        wanted = row.get_selected() == 1
+        if wanted == ((self.data.get("fan") or {}).get("manual")):
             return
-        tamam, cikti = gu_root("fan", "mod", "manuel" if istenen else "oto")
-        self._bildir(cikti or ("Tamam" if tamam else "Başarısız"))
-        self.yenile()
+        self._run("fan", "mode", "manual" if wanted else "auto", root=True)
 
-    def _fan_secildi(self, _satir, _p, kume):
-        if self._guncelleniyor:
+    def _fan_selected(self, _row, _p, curve_set):
+        if self._updating:
             return
-        # Başka fanın eğrisi yüklenecek — kaydedilmemiş düzenleme burada biter.
-        self.fan_widget[kume]["grafik"].kirli = False
-        self.yenile()
+        # Another fan's curve is about to load — the unsaved edit ends here.
+        self.fan_widget[curve_set]["graph"].dirty = False
+        self.refresh()
 
-    def _fan_grafik_degisti(self):
-        """Sürükleme bitti — altyazıyı hemen tazele ki '● kaydedilmedi' görünsün."""
-        for kume, w in self.fan_widget.items():
-            if w["grafik"].kirli and "kaydedilmedi" not in (w["satir"].get_subtitle() or ""):
-                mevcut = w["satir"].get_subtitle() or ""
-                w["satir"].set_subtitle("● kaydedilmedi" + ("  ·  " + mevcut if mevcut else ""))
+    def _fan_graph_changed(self):
+        """The drag ended — refresh the subtitle right away so '● unsaved' shows."""
+        for curve_set, w in self.fan_widget.items():
+            if w["graph"].dirty and "unsaved" not in (w["row"].get_subtitle() or ""):
+                existing = w["row"].get_subtitle() or ""
+                w["row"].set_subtitle("● unsaved" + ("  ·  " + existing if existing else ""))
 
-    def _fan_kaydet(self, _b, kume):
-        w = self.fan_widget[kume]
-        fan_ad = "cpu" if w["fan"].get_selected() == 0 else "gpu"
-        temp = w["grafik"].temp_dizesi()
-        yuzde = w["grafik"].yuzde_dizesi()
-        tamam, cikti = gu_root("fan", kume, fan_ad, temp, yuzde)
-        self._bildir(cikti.splitlines()[0] if cikti else ("Kaydedildi" if tamam else "Başarısız"))
-        if tamam:
-            w["grafik"].kirli = False      # kaydedildi, artık dosya kazanabilir
-        self.yenile()
+    def _fan_save(self, _b, curve_set):
+        w = self.fan_widget[curve_set]
+        fan_name = "cpu" if w["fan"].get_selected() == 0 else "gpu"
+        temp = w["graph"].temp_string()
+        percent = w["graph"].percent_string()
+        def done(ok):
+            if ok:
+                w["graph"].dirty = False   # saved, the file may win again
+        self._run("fan", curve_set, fan_name, temp, percent, root=True, on_done=done)
 
-    def _fan_sifirla(self, _b, kume):
-        w = self.fan_widget[kume]
-        fan_ad = "cpu" if w["fan"].get_selected() == 0 else "gpu"
-        tamam, cikti = gu_root("fan", "sifirla", kume, fan_ad)
-        self._bildir(cikti or ("Sıfırlandı" if tamam else "Başarısız"))
-        w["grafik"].kirli = False
-        self.yenile()
+    def _fan_reset(self, _b, curve_set):
+        w = self.fan_widget[curve_set]
+        fan_name = "cpu" if w["fan"].get_selected() == 0 else "gpu"
+        w["graph"].dirty = False
+        self._run("fan", "reset", curve_set, fan_name, root=True)
 
-    def _yenile_kurallar(self, d):
-        kurallar = d["kurallar"]["kaynaklar"]
-        for kaynak, w in self.kural_widget.items():
-            r = kurallar.get(kaynak)
+    def _refresh_rules(self, d):
+        rules = d["rules"]["sources"]
+        for source, w in self.rule_widget.items():
+            r = rules.get(source)
             if not r:
                 continue
 
-            for alan, ozel_yok in (("hz", False), ("hz_sessiz", True)):
-                secenekler = self._hz_secenekleri(ozel_yok)
-                w[f"{alan}_degerler"] = [v for _, v in secenekler]
-                self._model_ayarla(w[alan], [e for e, _ in secenekler])
-                deger = r.get(alan) or ("yok" if ozel_yok else "azami")
-                if deger in w[f"{alan}_degerler"]:
-                    w[alan].set_selected(w[f"{alan}_degerler"].index(deger))
+            for field, allow_none in (("hz", False), ("hz_quiet", True)):
+                options = self._hz_options(allow_none)
+                w[f"{field}_values"] = [v for _, v in options]
+                self._set_model(w[field], [e for e, _ in options])
+                value = r.get(field) or ("none" if allow_none else "max")
+                if value in w[f"{field}_values"]:
+                    w[field].set_selected(w[f"{field}_values"].index(value))
 
-            if r["profil"] in PROFIL_SECENEK:
-                w["profil"].set_selected(PROFIL_SECENEK.index(r["profil"]))
+            if r["profile"] in PROFILE_OPTIONS:
+                w["profile"].set_selected(PROFILE_OPTIONS.index(r["profile"]))
 
-            ozet = [r["hz_insan"]]
-            if r.get("hz_sessiz_insan"):
-                ozet.append(f"sessizken {r['hz_sessiz_insan']}")
-            if r["profil"] == "hatirla":
-                h = r.get("hatirlanan")
-                ozet.append(f"hatırla ({PROFIL_ADLARI.get(h, 'henüz yok')})")
-            elif r["profil"] != "dokunma":
-                ozet.append(PROFIL_ADLARI.get(r["profil"], r["profil"]))
-            simdiki = " ◀ şu an" if kaynak == d["guc"]["kaynak"] else ""
-            w["satir"].set_subtitle(" · ".join(ozet) + simdiki)
+            summary = [r["hz_label"]]
+            if r.get("hz_quiet_label"):
+                summary.append(f"in quiet {r['hz_quiet_label']}")
+            if r["profile"] == "remember":
+                h = r.get("remembered")
+                summary.append(f"remember ({PROFILE_LABELS.get(h, 'none yet')})")
+            elif r["profile"] != "leave":
+                summary.append(PROFILE_LABELS.get(r["profile"], r["profile"]))
+            current = " ◀ now" if source == d["power"]["source"] else ""
+            w["row"].set_subtitle(" · ".join(summary) + current)
 
-    def _yenile_kisayol(self, d):
-        k = d["kisayol"]
-        if not k.get("var"):
-            self.r_rog.set_subtitle("arka uç bulunamadı")
-            self.b_kisayol.set_sensitive(False)
+    def _refresh_shortcut(self, d):
+        k = d["shortcut"]
+        if not k.get("present"):
+            self.r_rog.set_subtitle("no backend found")
+            self.b_shortcut.set_sensitive(False)
             return
 
-        def metin(x):
+        def text(x):
             return {
-                "bizim": "bağlı",
-                "baskasinin": f"başkasında: {x.get('ad', '?')}",
-                "yok": "bağlı değil",
-            }.get(x.get("durum"), "?")
+                "ours": "bound",
+                "foreign": f"held by: {x.get('name', '?')}",
+                "unbound": "not bound",
+            }.get(x.get("status"), "?")
 
-        self.r_rog.set_subtitle(f"profil döngüsü — {metin(k['rog'])}")
-        self.r_fnf4.set_subtitle(f"Aura döngüsü — {metin(k['fnf4'])}")
-        hepsi_bizim = k["rog"].get("durum") == "bizim" and k["fnf4"].get("durum") == "bizim"
-        self.b_kisayol.set_label("Kaldır" if hepsi_bizim else "Kur")
+        self.r_rog.set_subtitle(f"profile cycle — {text(k['rog'])}")
+        self.r_fnf4.set_subtitle(f"Aura cycle — {text(k['fnf4'])}")
+        all_ours = k["rog"].get("status") == "ours" and k["fnf4"].get("status") == "ours"
+        self.b_shortcut.set_label("Uninstall" if all_ours else "Install")
 
-    # ------------------------------------------------------------ eylemler
-    def _bildir(self, metin):
-        self.toast.add_toast(Adw.Toast(title=metin, timeout=3))
+    # ------------------------------------------------------------ actions
+    def _toast(self, text):
+        self.toast.add_toast(Adw.Toast(title=text, timeout=3))
 
-    def _calistir(self, *args):
-        # Yeniden girişe karşı sigorta: bir komut çalışırken gelen ikinci istek
-        # yok sayılır. Sinyal döngüsü kaçarsa bile uygulama kilitlenmesin.
-        if getattr(self, "_calisiyor", False):
+    def _run(self, *args, root=False, on_done=None):
+        """Run the command **asynchronously** — the GTK main thread is never blocked.
+
+        The first version was a synchronous `subprocess.run` and the app froze on
+        `gu gpu integrated`: supergfxd waits **30 seconds** for the user to log
+        out before switching to Integrated. The window stayed dead that whole time.
+        """
+        if getattr(self, "_running", False):
             return
-        self._calisiyor = True
+        self._running = True
+        path = shutil.which("gu") or "gu"
+        argv = (["pkexec", path] if root else [path]) + [str(a) for a in args]
         try:
-            tamam, cikti = gu(*args)
-            self._bildir(cikti if cikti else ("Tamam" if tamam else "Başarısız"))
-            self.yenile()
-        finally:
-            self._calisiyor = False
-
-    def _profil_secildi(self, satir, _p):
-        if self._guncelleniyor:
+            process = Gio.Subprocess.new(
+                argv, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
+            )
+        except GLib.Error as e:
+            self._running = False
+            self._toast(str(e))
             return
-        yeni = ["quiet", "balanced", "performance"][satir.get_selected()]
-        if yeni == (self.veri.get("profil", {}) or {}).get("etkin"):
-            return          # zaten oradayız — komut üretme
-        self._calistir("profil", yeni)
+        self._busy(True)
+        process.communicate_utf8_async(None, None, self._run_finished, on_done)
 
-    def _hz_secildi(self, satir, _p):
-        if self._guncelleniyor:
-            return
-        i = satir.get_selected()
-        if 0 <= i < len(getattr(self, "hz_degerler", [])):
-            yeni = self.hz_degerler[i]
-            if yeni == (self.veri.get("ekran", {}) or {}).get("simdiki_mhz"):
-                return      # zaten o hızdayız
-            self._calistir("ekran", str(yeni / 1000.0))
+    def _run_finished(self, process, result, on_done):
+        self._running = False
+        self._busy(False)
+        try:
+            _ok, output, error = process.communicate_utf8_finish(result)
+            ok = process.get_successful()
+            text = (output or "").strip() or (error or "").strip()
+        except GLib.Error as e:
+            ok, text = False, str(e)
+        self._toast(
+            text.splitlines()[0] if text else ("OK" if ok else "Failed")
+        )
+        if on_done:
+            on_done(ok)
+        self.refresh()
 
-    def _aura_secildi(self, satir, _p):
-        if self._guncelleniyor:
+    def _busy(self, on):
+        """Change the cursor during a long command — so the window is not taken for frozen."""
+        self.set_cursor(Gdk.Cursor.new_from_name("progress" if on else "default", None))
+
+    def _profile_selected(self, row, _p):
+        if self._updating:
             return
-        i = satir.get_selected()
-        if 0 <= i < len(getattr(self, "aura_degerler", [])):
-            yeni = self.aura_degerler[i]
-            if yeni == (self.veri.get("aura", {}) or {}).get("mod"):
-                return      # zaten o efektteyiz
-            self._calistir("aura", str(yeni))
+        new_profile = ["quiet", "balanced", "performance"][row.get_selected()]
+        if new_profile == (self.data.get("profile", {}) or {}).get("active"):
+            return          # already there — do not emit a command
+        self._run("profile", new_profile)
+
+    def _hz_selected(self, row, _p):
+        if self._updating:
+            return
+        i = row.get_selected()
+        if 0 <= i < len(getattr(self, "hz_values", [])):
+            new_value = self.hz_values[i]
+            if new_value == (self.data.get("display", {}) or {}).get("current_mhz"):
+                return      # already at that rate
+            self._run("display", str(new_value / 1000.0))
+
+    def _aura_selected(self, row, _p):
+        if self._updating:
+            return
+        i = row.get_selected()
+        if 0 <= i < len(getattr(self, "aura_values", [])):
+            new_value = self.aura_values[i]
+            if new_value == (self.data.get("aura", {}) or {}).get("mode"):
+                return      # already on that effect
+            self._run("aura", str(new_value))
 
     @staticmethod
     def _rgba_hex(rgba):
@@ -785,85 +888,85 @@ class Pencere(Adw.ApplicationWindow):
             round(rgba.red * 255), round(rgba.green * 255), round(rgba.blue * 255)
         )
 
-    def _renk1_secildi(self, dugme, _p):
-        if self._guncelleniyor:
+    def _color1_selected(self, button, _p):
+        if self._updating:
             return
-        yeni = self._rgba_hex(dugme.get_rgba())
-        if yeni == (self.veri.get("aura", {}) or {}).get("renk1"):
+        new_value = self._rgba_hex(button.get_rgba())
+        if new_value == (self.data.get("aura", {}) or {}).get("color1"):
             return
-        self._calistir("aura", "renk", yeni)
+        self._run("aura", "color", new_value)
 
-    def _renk2_secildi(self, dugme, _p):
-        if self._guncelleniyor:
+    def _color2_selected(self, button, _p):
+        if self._updating:
             return
-        yeni = self._rgba_hex(dugme.get_rgba())
-        if yeni == (self.veri.get("aura", {}) or {}).get("renk2"):
+        new_value = self._rgba_hex(button.get_rgba())
+        if new_value == (self.data.get("aura", {}) or {}).get("color2"):
             return
-        simdiki = (self.veri.get("aura", {}) or {}).get("renk1") or "000000"
-        self._calistir("aura", "renk", simdiki, yeni)
+        current = (self.data.get("aura", {}) or {}).get("color1") or "000000"
+        self._run("aura", "color", current, new_value)
 
-    def _hiz_secildi(self, satir, _p):
-        if self._guncelleniyor:
+    def _speed_selected(self, row, _p):
+        if self._updating:
             return
-        hizlar = getattr(self, "aura_hizlar", ["Low", "Med", "High"])
-        i = satir.get_selected()
-        if 0 <= i < len(hizlar) and hizlar[i] != (self.veri.get("aura", {}) or {}).get("hiz"):
-            self._calistir("aura", "hiz", hizlar[i])
+        speeds = getattr(self, "aura_speeds", ["Low", "Med", "High"])
+        i = row.get_selected()
+        if 0 <= i < len(speeds) and speeds[i] != (self.data.get("aura", {}) or {}).get("speed"):
+            self._run("aura", "speed", speeds[i])
 
-    def _parlaklik_secildi(self, satir, _p):
-        if self._guncelleniyor:
+    def _brightness_selected(self, row, _p):
+        if self._updating:
             return
-        if satir.get_selected() == (self.veri.get("aura", {}) or {}).get("parlaklik"):
+        if row.get_selected() == (self.data.get("aura", {}) or {}).get("brightness"):
             return
-        self._calistir("aura", "parlaklik", str(satir.get_selected()))
+        self._run("aura", "brightness", str(row.get_selected()))
 
-    def _kural_hz_secildi(self, satir, _p, kaynak, alan):
-        if self._guncelleniyor:
+    def _rule_hz_selected(self, row, _p, source, field):
+        if self._updating:
             return
-        w = self.kural_widget[kaynak]
-        degerler = w[f"{alan}_degerler"]
-        i = satir.get_selected()
-        if not (0 <= i < len(degerler)):
+        w = self.rule_widget[source]
+        values = w[f"{field}_values"]
+        i = row.get_selected()
+        if not (0 <= i < len(values)):
             return
-        mevcut = ((self.veri.get("kurallar", {}) or {}).get("kaynaklar", {}) or {}).get(kaynak, {})
-        if degerler[i] == (mevcut.get(alan) or ("yok" if alan == "hz_sessiz" else None)):
+        existing = ((self.data.get("rules", {}) or {}).get("sources", {}) or {}).get(source, {})
+        if values[i] == (existing.get(field) or ("none" if field == "hz_quiet" else None)):
             return
-        self._calistir("kural", f"{kaynak}.{alan}={degerler[i]}")
+        self._run("rule", f"{source}.{field}={values[i]}")
 
-    def _kural_profil_secildi(self, satir, _p, kaynak):
-        if self._guncelleniyor:
+    def _rule_profile_selected(self, row, _p, source):
+        if self._updating:
             return
-        i = satir.get_selected()
-        if not (0 <= i < len(PROFIL_SECENEK)):
+        i = row.get_selected()
+        if not (0 <= i < len(PROFILE_OPTIONS)):
             return
-        mevcut = ((self.veri.get("kurallar", {}) or {}).get("kaynaklar", {}) or {}).get(kaynak, {})
-        if PROFIL_SECENEK[i] == mevcut.get("profil"):
+        existing = ((self.data.get("rules", {}) or {}).get("sources", {}) or {}).get(source, {})
+        if PROFILE_OPTIONS[i] == existing.get("profile"):
             return
-        self._calistir("kural", f"{kaynak}.profil={PROFIL_SECENEK[i]}")
+        self._run("rule", f"{source}.profile={PROFILE_OPTIONS[i]}")
 
-    def _kural_sifirla(self, _b):
-        self._calistir("kural", "--sifirla")
+    def _rule_reset(self, _b):
+        self._run("rule", "--reset")
 
-    def _hatirlananlari_unut(self, _b):
-        yol = GLib.build_filenamev([GLib.get_user_config_dir(), "gu", "hatirlanan"])
+    def _forget_remembered(self, _b):
+        path = GLib.build_filenamev([GLib.get_user_config_dir(), "gu", "remembered"])
         try:
-            Gio.File.new_for_path(yol).delete(None)
-            self._bildir("Hatırlanan profiller silindi")
+            Gio.File.new_for_path(path).delete(None)
+            self._toast("Remembered profiles deleted")
         except GLib.Error as e:
-            self._bildir("Silinemedi" if "No such file" not in e.message else "Zaten boş")
-        self.yenile()
+            self._toast("Could not delete" if "No such file" not in e.message else "Already empty")
+        self.refresh()
 
-    def _kisayol_kur(self, _b):
-        self._calistir("kisayol", "kaldir" if self.b_kisayol.get_label() == "Kaldır" else "kur")
+    def _shortcut_install(self, _b):
+        self._run("shortcut", "uninstall" if self.b_shortcut.get_label() == "Uninstall" else "install")
 
 
-class Uygulama(Adw.Application):
+class Application(Adw.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
 
     def do_activate(self):
-        (self.props.active_window or Pencere(self)).present()
+        (self.props.active_window or Window(self)).present()
 
 
 if __name__ == "__main__":
-    sys.exit(Uygulama().run(sys.argv))
+    sys.exit(Application().run(sys.argv))

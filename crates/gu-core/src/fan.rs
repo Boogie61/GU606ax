@@ -1,38 +1,38 @@
-//! Fan eğrisi — `asus_custom_fan_curve` hwmon'u.
+//! Fan curve — the `asus_custom_fan_curve` hwmon.
 //!
-//! Bu alanda dört ölçülmüş mayın var; dördü de koda yazılı:
+//! There are four measured pitfalls in this area; all four are written into the code:
 //!
-//! 1. **`pwmN_enable` ters belgelenmişti.** `1` = özel eğri AÇIK, `2` = firmware,
-//!    `3` = fabrikayı yeniden oku + kapat. Ölçüm 2026-07-31: ikisi de `2` idi,
-//!    yani özel eğri hiç devrede değildi. `1` yazınca fan 2699 → 4465 rpm.
+//! 1. **`pwmN_enable` was documented backwards.** `1` = custom curve ON, `2` = firmware,
+//!    `3` = re-read the factory curve + turn off. Measurement 2026-07-31: both were `2`,
+//!    so the custom curve was never engaged. Writing `1` took the fan from 2699 to 4465 rpm.
 //!
-//! 2. **Kafes `ceil`, `floor` değil.** Sürücü okurken `raw = 255·%/100` (floor),
-//!    yazarken `% = 100·raw/255` (floor). `floor` kafesi round-trip'te 101 yüzde
-//!    değerinin 95'ini aşağı kaydırıyor — "eğrinin aşağı yürümesi" tam olarak bu.
-//!    `ceil` kafesinde 101/101 kararlı.
+//! 2. **The lattice is `ceil`, not `floor`.** The driver reads with `raw = 255·%/100`
+//!    (floor) and writes with `% = 100·raw/255` (floor). A `floor` lattice shifts 95 of
+//!    the 101 percent values down on a round trip — that is exactly "the curve walking
+//!    downwards". With a `ceil` lattice all 101 are stable.
 //!
-//! 3. **Geri okuma hiçbir şey doğrulamıyor.** `fan_curve_show()` sürücünün RAM
-//!    cache'inden (`data->percents[]`) okuyor, firmware'e hiç gitmiyor. Tek
-//!    geçerli kanıt **RPM ölçümü** (`acpi_fan/fan1_input`, eşik 8 RPM, ≥90 s).
+//! 3. **The read-back verifies nothing.** `fan_curve_show()` reads from the driver's
+//!    RAM cache (`data->percents[]`) and never goes to the firmware. The only valid
+//!    proof is an **RPM measurement** (`acpi_fan/fan1_input`, threshold 8 RPM, ≥90 s).
 //!
-//! 4. **Her profil değişimi eğriyi sessizce kapatıyor.** Kernel
-//!    `throttle_thermal_policy_write()` sonunda `custom_fan_curves[*].enabled =
-//!    false` yapıyor. Bunu ancak sürekli nöbet tutan bir şey düzeltebilir —
-//!    `gud`'un varlık sebebi budur.
+//! 4. **Every profile change silently turns the curve off.** At the end of
+//!    `throttle_thermal_policy_write()` the kernel sets `custom_fan_curves[*].enabled =
+//!    false`. Only something that keeps watch continuously can fix that — that is
+//!    `gud`'s reason to exist.
 //!
-//! Ek: eğri değerleri **profile bağlı**. Sürücü profil değişince o profilin
-//! fabrika eğrisini yeniden okuyor, yani okunan eğri hangi profilde okunduğuna
-//! göre farklı. Cache tutulacaksa profil de saklanmalı.
+//! Also: the curve values are **profile-dependent**. When the profile changes the driver
+//! re-reads that profile's factory curve, so the curve you read depends on which profile
+//! it was read under. If it is cached, the profile must be stored alongside it.
 
-use crate::profil::Profil;
+use crate::profile::Profile;
 use crate::sysfs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub const NOKTA: usize = 8;
-/// 70 °C üstünde asgari duty: `(T − 70) × 1,2` yüzde.
-pub const GUVENLIK_ESIGI_C: u8 = 70;
-pub const GUVENLIK_KATSAYI: f64 = 1.2;
+pub const POINTS: usize = 8;
+/// Minimum duty above 70 °C: `(T − 70) × 1.2` percent.
+pub const SAFETY_THRESHOLD_C: u8 = 70;
+pub const SAFETY_FACTOR: f64 = 1.2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fan {
@@ -41,13 +41,13 @@ pub enum Fan {
 }
 
 impl Fan {
-    pub fn indeks(&self) -> usize {
+    pub fn index(&self) -> usize {
         match self {
             Fan::Cpu => 1,
             Fan::Gpu => 2,
         }
     }
-    pub fn ad(&self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
             Fan::Cpu => "cpu",
             Fan::Gpu => "gpu",
@@ -55,72 +55,72 @@ impl Fan {
     }
 }
 
-/// Yüzde 0-255 ham değere — **ceil kafesi**.
-pub fn yuzde_ham(y: u8) -> u8 {
+/// Percent to a raw 0-255 value — **ceil lattice**.
+pub fn percent_to_raw(y: u8) -> u8 {
     (((y.min(100) as u16) * 255 + 99) / 100) as u8
 }
 
-/// Ham 0-255 yüzdeye — sürücünün yaptığı dönüşümün aynısı (floor).
-pub fn ham_yuzde(h: u8) -> u8 {
+/// Raw 0-255 to percent — identical to the conversion the driver does (floor).
+pub fn raw_to_percent(h: u8) -> u8 {
     ((h as u16) * 100 / 255) as u8
 }
 
-/// Sekiz noktalı eğri. Kanonik birim **yüzde**; ham pwm asla kalıcılaştırılmaz.
+/// An eight-point curve. The canonical unit is **percent**; raw pwm is never persisted.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Egri {
-    pub sicaklik: [u8; NOKTA],
-    pub yuzde: [u8; NOKTA],
+pub struct Curve {
+    pub temp: [u8; POINTS],
+    pub percent: [u8; POINTS],
 }
 
-impl Egri {
-    /// Güvenlik kuralını uygula: 70 °C üstündeki her nokta en az
-    /// `(T − 70) × 1,2` yüzde olmalı.
+impl Curve {
+    /// Apply the safety rule: every point above 70 °C must be at least
+    /// `(T − 70) × 1.2` percent.
     ///
-    /// ⚠️ Bu **yazma yolunda** uygulanır, arayüzde değil. G-Helper'ın hatası
-    /// kuralı yalnız grafik sürüklemesine koymaktı; CLI/D-Bus'tan gelen eğri
-    /// korumasız kalıyordu.
-    pub fn guvenlik_uygula(&mut self) -> bool {
-        let mut degisti = false;
-        for i in 0..NOKTA {
-            let t = self.sicaklik[i];
-            if t > GUVENLIK_ESIGI_C {
-                let asgari = (((t - GUVENLIK_ESIGI_C) as f64) * GUVENLIK_KATSAYI).ceil() as u8;
-                if self.yuzde[i] < asgari {
-                    self.yuzde[i] = asgari.min(100);
-                    degisti = true;
+    /// ⚠️ This is enforced on the **write path**, not in the interface. G-Helper's
+    /// mistake was putting the rule only in the graph drag; a curve arriving over
+    /// the CLI/D-Bus stayed unprotected.
+    pub fn apply_safety(&mut self) -> bool {
+        let mut changed = false;
+        for i in 0..POINTS {
+            let t = self.temp[i];
+            if t > SAFETY_THRESHOLD_C {
+                let minimum = (((t - SAFETY_THRESHOLD_C) as f64) * SAFETY_FACTOR).ceil() as u8;
+                if self.percent[i] < minimum {
+                    self.percent[i] = minimum.min(100);
+                    changed = true;
                 }
             }
         }
-        degisti
+        changed
     }
 
-    /// Sıcaklıklar artan mı, yüzdeler azalmıyor mu.
+    /// Are the temperatures increasing, and the percentages non-decreasing.
     ///
-    /// Firmware katlanmış eğriyi **reddetmiyor**, saçmalık olarak okuyor —
-    /// o yüzden reddi biz yapıyoruz.
-    pub fn dogrula(&self) -> Result<(), String> {
-        for i in 1..NOKTA {
-            if self.sicaklik[i] < self.sicaklik[i - 1] {
+    /// The firmware **does not reject** a folded curve, it reads it as nonsense —
+    /// so we do the rejecting.
+    pub fn validate(&self) -> Result<(), String> {
+        for i in 1..POINTS {
+            if self.temp[i] < self.temp[i - 1] {
                 return Err(format!(
-                    "sıcaklıklar artmalı: nokta {} ({} °C) < nokta {} ({} °C)",
+                    "temperatures must increase: point {} ({} °C) < point {} ({} °C)",
                     i + 1,
-                    self.sicaklik[i],
+                    self.temp[i],
                     i,
-                    self.sicaklik[i - 1]
+                    self.temp[i - 1]
                 ));
             }
-            if self.yuzde[i] < self.yuzde[i - 1] {
+            if self.percent[i] < self.percent[i - 1] {
                 return Err(format!(
-                    "duty azalmamalı: nokta {} (%{}) < nokta {} (%{})",
+                    "duty must not decrease: point {} ({}%) < point {} ({}%)",
                     i + 1,
-                    self.yuzde[i],
+                    self.percent[i],
                     i,
-                    self.yuzde[i - 1]
+                    self.percent[i - 1]
                 ));
             }
         }
-        if self.yuzde.iter().any(|&y| y > 100) {
-            return Err("duty %100'ü aşamaz".into());
+        if self.percent.iter().any(|&y| y > 100) {
+            return Err("duty cannot exceed 100%".into());
         }
         Ok(())
     }
@@ -130,189 +130,191 @@ fn hwmon() -> Option<PathBuf> {
     sysfs::hwmon("asus_custom_fan_curve")
 }
 
-fn nokta_yolu(h: &std::path::Path, fan: Fan, i: usize, alan: &str) -> PathBuf {
-    h.join(format!("pwm{}_auto_point{}_{alan}", fan.indeks(), i + 1))
+fn point_path(h: &std::path::Path, fan: Fan, i: usize, field: &str) -> PathBuf {
+    h.join(format!("pwm{}_auto_point{}_{field}", fan.index(), i + 1))
 }
 
-/// Sürücünün **cache'inden** okur — firmware'i doğrulamaz (mayın 3).
-pub fn oku(fan: Fan) -> Option<Egri> {
+/// Reads from the driver's **cache** — it does not verify the firmware (pitfall 3).
+pub fn read(fan: Fan) -> Option<Curve> {
     let h = hwmon()?;
-    let mut e = Egri { sicaklik: [0; NOKTA], yuzde: [0; NOKTA] };
-    for i in 0..NOKTA {
-        e.sicaklik[i] = sysfs::oku_i64(nokta_yolu(&h, fan, i, "temp"))? as u8;
-        e.yuzde[i] = ham_yuzde(sysfs::oku_i64(nokta_yolu(&h, fan, i, "pwm"))? as u8);
+    let mut e = Curve { temp: [0; POINTS], percent: [0; POINTS] };
+    for i in 0..POINTS {
+        e.temp[i] = sysfs::read_i64(point_path(&h, fan, i, "temp"))? as u8;
+        e.percent[i] = raw_to_percent(sysfs::read_i64(point_path(&h, fan, i, "pwm"))? as u8);
     }
     Some(e)
 }
 
-/// `pwmN_enable` — `1` özel eğri açık, `2` firmware, `3` fabrikayı oku+kapat.
-pub fn etkin_mi(fan: Fan) -> Option<bool> {
+/// `pwmN_enable` — `1` custom curve on, `2` firmware, `3` read the factory curve + off.
+pub fn is_enabled(fan: Fan) -> Option<bool> {
     let h = hwmon()?;
-    Some(sysfs::oku_i64(h.join(format!("pwm{}_enable", fan.indeks())))? == 1)
+    Some(sysfs::read_i64(h.join(format!("pwm{}_enable", fan.index())))? == 1)
 }
 
-/// Eğriyi yaz ve **en sonda** etkinleştir.
+/// Write the curve and enable it **last**.
 ///
-/// Sıra önemli: 16 değer inmeden `enable=1` yazmak yarım eğriyi devreye sokar.
-/// Hata **yutulmaz** — asusctl'in `write_to_device()`'ı son adımı `.ok()` ile
-/// yutup yine `Ok(())` dönüyor, tam olarak `Sonuc`'un yakalamak için var olduğu hata.
-pub fn yaz(fan: Fan, egri: &Egri) -> io::Result<()> {
-    let h = hwmon().ok_or_else(|| io::Error::other("asus_custom_fan_curve hwmon yok"))?;
-    let mut e = egri.clone();
-    e.guvenlik_uygula();
-    e.dogrula().map_err(io::Error::other)?;
+/// The order matters: writing `enable=1` before all 16 values have landed puts half
+/// a curve into service. The error is **not swallowed** — asusctl's `write_to_device()`
+/// swallows the last step with `.ok()` and still returns `Ok(())`, exactly the failure
+/// `Outcome` exists to catch.
+pub fn write(fan: Fan, curve: &Curve) -> io::Result<()> {
+    let h = hwmon().ok_or_else(|| io::Error::other("no asus_custom_fan_curve hwmon"))?;
+    let mut e = curve.clone();
+    e.apply_safety();
+    e.validate().map_err(io::Error::other)?;
 
-    for i in 0..NOKTA {
-        sysfs::yaz(nokta_yolu(&h, fan, i, "temp"), &e.sicaklik[i].to_string())?;
-        sysfs::yaz(
-            nokta_yolu(&h, fan, i, "pwm"),
-            &yuzde_ham(e.yuzde[i]).to_string(),
+    for i in 0..POINTS {
+        sysfs::write(point_path(&h, fan, i, "temp"), &e.temp[i].to_string())?;
+        sysfs::write(
+            point_path(&h, fan, i, "pwm"),
+            &percent_to_raw(e.percent[i]).to_string(),
         )?;
     }
-    // EN SONDA.
-    sysfs::yaz(h.join(format!("pwm{}_enable", fan.indeks())), "1")
+    // LAST.
+    sysfs::write(h.join(format!("pwm{}_enable", fan.index())), "1")
 }
 
-/// Özel eğriyi kapat, firmware'e dön.
-pub fn kapat(fan: Fan) -> io::Result<()> {
-    let h = hwmon().ok_or_else(|| io::Error::other("asus_custom_fan_curve hwmon yok"))?;
-    sysfs::yaz(h.join(format!("pwm{}_enable", fan.indeks())), "2")
+/// Turn the custom curve off, back to the firmware.
+pub fn disable(fan: Fan) -> io::Result<()> {
+    let h = hwmon().ok_or_else(|| io::Error::other("no asus_custom_fan_curve hwmon"))?;
+    sysfs::write(h.join(format!("pwm{}_enable", fan.index())), "2")
 }
 
-/// Yalnız `enable=1` yaz — eğri zaten yerinde, profil değişimi kapatmışsa.
-/// `gud`'un nöbet döngüsünün sıcak yolu.
-pub fn yeniden_etkinlestir(fan: Fan) -> io::Result<()> {
-    let h = hwmon().ok_or_else(|| io::Error::other("asus_custom_fan_curve hwmon yok"))?;
-    sysfs::yaz(h.join(format!("pwm{}_enable", fan.indeks())), "1")
+/// Write only `enable=1` — the curve is already in place and a profile change turned it off.
+/// The hot path of `gud`'s watch loop.
+pub fn reenable(fan: Fan) -> io::Result<()> {
+    let h = hwmon().ok_or_else(|| io::Error::other("no asus_custom_fan_curve hwmon"))?;
+    sysfs::write(h.join(format!("pwm{}_enable", fan.index())), "1")
 }
 
-// ---------------------------------------------------------------- hazır eğriler
+// ---------------------------------------------------------------- preset curves
 //
-// Editör değil **hazır eğri** — alanda dört mayın var ve her biri sessizce
-// yanlış sonuç üretiyor. Kullanıcı hazır eğrilerden şikâyet ederse editör gelir.
+// Preset curves, **not** an editor — there are four pitfalls in this area and each
+// one silently produces a wrong result. If users complain about the presets, an
+// editor follows.
 
-/// Ölçülmüş **fabrika** eğrileri — hazır eğrilerin karşılaştırma tabanı.
+/// The measured **factory** curves — the comparison baseline for the presets.
 ///
-/// `[ÖLÇÜM 2026-08-01]` `asus_custom_fan_curve` hwmon'undan, `pwm1_enable=2`
-/// (firmware) hâlindeyken okundu. Boştaki (48 °C) gerçek RPM: cpu 2698, gpu 2300.
-pub const FABRIKA_QUIET_CPU: ([u8; NOKTA], [u8; NOKTA]) =
+/// `[MEASUREMENT 2026-08-01]` read from the `asus_custom_fan_curve` hwmon while in
+/// `pwm1_enable=2` (firmware) state. Real idle RPM (48 °C): cpu 2698, gpu 2300.
+pub const FACTORY_QUIET_CPU: ([u8; POINTS], [u8; POINTS]) =
     ([0, 55, 59, 63, 67, 71, 75, 79], [0, 4, 10, 17, 21, 33, 43, 50]);
 
-/// Profil ve fana göre hazır eğri.
+/// The preset curve for a profile and a fan.
 ///
-/// **Tasarım kuralı: boşta fabrikadan sessiz olacak.** İlk sürümde `Balanced`
-/// presetinin ilk noktası %10'du; ölçüm boşta 2698 → **3120 rpm** gösterdi, yani
-/// eğri fanı susturmak yerine hızlandırıyordu. Projenin çıkış noktası
-/// "boşta dönen fanlar" olduğu için bu bir regresyondu.
+/// **Design rule: quieter than the factory at idle.** In the first version the first
+/// point of the `Balanced` preset was 10%; the measurement showed 2698 → **3120 rpm**
+/// at idle, i.e. the curve was speeding the fan up instead of quieting it. Since the
+/// whole project started from "fans spinning at idle", that was a regression.
 ///
-/// Şimdi ilk iki nokta **sıfır** — 55 °C altında fan firmware'den daha sessiz.
-/// Yük tarafı güvenlik kuralına (`(T−70)×1,2`) ve dik rampaya bırakılıyor.
-pub fn hazir(profil: Profil, fan: Fan) -> Egri {
-    let sicaklik = match fan {
+/// The first two points are now **zero** — below 55 °C the fan is quieter than the
+/// firmware. The load side is left to the safety rule (`(T−70)×1.2`) and a steep ramp.
+pub fn preset(profile: Profile, fan: Fan) -> Curve {
+    let temp = match fan {
         Fan::Cpu => [0, 55, 60, 65, 70, 75, 80, 85],
         Fan::Gpu => [0, 50, 55, 60, 65, 70, 75, 80],
     };
-    let yuzde = match profil {
-        // Boşta tamamen sessiz; ısınınca fabrikanın altında kalıp geç tırmanır.
-        Profil::Quiet => [0, 0, 6, 14, 24, 36, 52, 70],
-        // Fabrikaya yakın ama boşta sıfır.
-        Profil::Balanced => [0, 3, 10, 20, 32, 46, 64, 82],
-        // Erken ve sert — sıcaklığı düşük tutmak öncelik.
-        Profil::Performance => [0, 18, 32, 48, 62, 76, 90, 100],
+    let percent = match profile {
+        // Completely silent at idle; once warm it stays under the factory and climbs late.
+        Profile::Quiet => [0, 0, 6, 14, 24, 36, 52, 70],
+        // Close to the factory but zero at idle.
+        Profile::Balanced => [0, 3, 10, 20, 32, 46, 64, 82],
+        // Early and hard — keeping the temperature low is the priority.
+        Profile::Performance => [0, 18, 32, 48, 62, 76, 90, 100],
     };
-    let mut e = Egri { sicaklik, yuzde };
-    e.guvenlik_uygula();
+    let mut e = Curve { temp, percent };
+    e.apply_safety();
     e
 }
 
-// ---------------------------------------------------------------- yapılandırma
+// ---------------------------------------------------------------- configuration
 //
-// Eğriler artık kodda gömülü değil. `hazir()` yalnız **başlangıç noktası**;
-// kullanıcı düzenledikçe `/etc/gu/egriler` kazanır.
+// The curves are no longer baked into the code. `preset()` is only a **starting
+// point**; as the user edits, `/etc/gu/curves` wins.
 //
-// Neden /etc: eğriyi uygulayan `gud` root ve sistem servisi; kullanıcının ev
-// dizinini okumak (hangi kullanıcı?) yanlış olurdu. Yazma root ister — GUI
-// `pkexec` ile çağırır.
+// Why /etc: the thing that applies the curve, `gud`, is root and a system service;
+// reading the user's home directory (which user?) would be wrong. Writing requires
+// root — the GUI calls it via `pkexec`.
 
-/// Kullanıcının seçebildiği eğri kümesi. Üç donanım profili + **Manuel**.
+/// The curve set the user can select. Three hardware profiles + **Manual**.
 ///
-/// `Manuel` bir donanım profili **değil**: seçildiğinde `gud` platform profili
-/// ne olursa olsun bu eğriyi uygular. G-Helper'ın "Manual" kipinin karşılığı.
+/// `Manual` is **not** a hardware profile: when it is selected `gud` applies this
+/// curve whatever the platform profile is. The equivalent of G-Helper's "Manual" mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EgriKumesi {
-    Sessiz,
-    Dengeli,
-    Performans,
-    Manuel,
+pub enum CurveSet {
+    Quiet,
+    Balanced,
+    Performance,
+    Manual,
 }
 
-impl EgriKumesi {
-    pub const HEPSI: [EgriKumesi; 4] = [
-        EgriKumesi::Sessiz,
-        EgriKumesi::Dengeli,
-        EgriKumesi::Performans,
-        EgriKumesi::Manuel,
+impl CurveSet {
+    pub const ALL: [CurveSet; 4] = [
+        CurveSet::Quiet,
+        CurveSet::Balanced,
+        CurveSet::Performance,
+        CurveSet::Manual,
     ];
 
-    pub fn ad(&self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
-            EgriKumesi::Sessiz => "quiet",
-            EgriKumesi::Dengeli => "balanced",
-            EgriKumesi::Performans => "performance",
-            EgriKumesi::Manuel => "manuel",
+            CurveSet::Quiet => "quiet",
+            CurveSet::Balanced => "balanced",
+            CurveSet::Performance => "performance",
+            CurveSet::Manual => "manual",
         }
     }
 
-    pub fn turkce(&self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
-            EgriKumesi::Sessiz => "Sessiz",
-            EgriKumesi::Dengeli => "Dengeli",
-            EgriKumesi::Performans => "Performans",
-            EgriKumesi::Manuel => "Manuel",
+            CurveSet::Quiet => "Quiet",
+            CurveSet::Balanced => "Balanced",
+            CurveSet::Performance => "Performance",
+            CurveSet::Manual => "Manual",
         }
     }
 
-    pub fn ayristir(s: &str) -> Option<EgriKumesi> {
+    pub fn parse(s: &str) -> Option<CurveSet> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "quiet" | "sessiz" => Some(EgriKumesi::Sessiz),
-            "balanced" | "dengeli" => Some(EgriKumesi::Dengeli),
-            "performance" | "performans" => Some(EgriKumesi::Performans),
-            "manuel" | "manual" => Some(EgriKumesi::Manuel),
+            "quiet" => Some(CurveSet::Quiet),
+            "balanced" => Some(CurveSet::Balanced),
+            "performance" => Some(CurveSet::Performance),
+            "manual" => Some(CurveSet::Manual),
             _ => None,
         }
     }
 
-    /// Donanım profilinin karşılığı. `Manuel`'in yok — o profilden bağımsız.
-    pub fn profil(&self) -> Option<Profil> {
+    /// The matching hardware profile. `Manual` has none — it is profile-independent.
+    pub fn profile(&self) -> Option<Profile> {
         match self {
-            EgriKumesi::Sessiz => Some(Profil::Quiet),
-            EgriKumesi::Dengeli => Some(Profil::Balanced),
-            EgriKumesi::Performans => Some(Profil::Performance),
-            EgriKumesi::Manuel => None,
+            CurveSet::Quiet => Some(Profile::Quiet),
+            CurveSet::Balanced => Some(Profile::Balanced),
+            CurveSet::Performance => Some(Profile::Performance),
+            CurveSet::Manual => None,
         }
     }
 
-    pub fn profilden(p: Profil) -> EgriKumesi {
+    pub fn from_profile(p: Profile) -> CurveSet {
         match p {
-            Profil::Quiet => EgriKumesi::Sessiz,
-            Profil::Balanced => EgriKumesi::Dengeli,
-            Profil::Performance => EgriKumesi::Performans,
+            Profile::Quiet => CurveSet::Quiet,
+            Profile::Balanced => CurveSet::Balanced,
+            Profile::Performance => CurveSet::Performance,
         }
     }
 }
 
-pub const AYAR_DIZINI: &str = "/etc/gu";
+pub const CONFIG_DIR: &str = "/etc/gu";
 
-fn egri_dosyasi() -> PathBuf {
-    Path::new(AYAR_DIZINI).join("egriler")
+fn curve_file() -> PathBuf {
+    Path::new(CONFIG_DIR).join("curves")
 }
 
-fn mod_dosyasi() -> PathBuf {
-    Path::new(AYAR_DIZINI).join("egri-modu")
+fn mode_file() -> PathBuf {
+    Path::new(CONFIG_DIR).join("curve-mode")
 }
 
-fn satirlar() -> Vec<(String, String)> {
-    std::fs::read_to_string(egri_dosyasi())
+fn lines() -> Vec<(String, String)> {
+    std::fs::read_to_string(curve_file())
         .unwrap_or_default()
         .lines()
         .filter(|s| !s.trim_start().starts_with('#'))
@@ -323,200 +325,200 @@ fn satirlar() -> Vec<(String, String)> {
         .collect()
 }
 
-fn dizi_coz(s: &str) -> Option<[u8; NOKTA]> {
+fn parse_array(s: &str) -> Option<[u8; POINTS]> {
     let v: Vec<u8> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-    (v.len() == NOKTA).then(|| {
-        let mut a = [0u8; NOKTA];
+    (v.len() == POINTS).then(|| {
+        let mut a = [0u8; POINTS];
         a.copy_from_slice(&v);
         a
     })
 }
 
-fn dizi_yaz(a: &[u8; NOKTA]) -> String {
+fn format_array(a: &[u8; POINTS]) -> String {
     a.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")
 }
 
-/// Kullanıcının kaydettiği eğri; yoksa `hazir()`.
+/// The curve the user saved; if there is none, `preset()`.
 ///
-/// `Manuel` için varsayılan `Dengeli`'nin hazır eğrisidir — boş bir eğriyle
-/// başlamak fanı durdurur ve tehlikeli olurdu.
-pub fn egri(kume: EgriKumesi, fan: Fan) -> Egri {
-    let temel = match kume.profil() {
-        Some(p) => hazir(p, fan),
-        None => hazir(Profil::Balanced, fan),
+/// For `Manual` the default is `Balanced`'s preset curve — starting from an empty
+/// curve would stop the fan and be dangerous.
+pub fn curve(set: CurveSet, fan: Fan) -> Curve {
+    let base = match set.profile() {
+        Some(p) => preset(p, fan),
+        None => preset(Profile::Balanced, fan),
     };
-    let anahtar = |alan: &str| format!("{}.{}.{alan}", kume.ad(), fan.ad());
-    let s = satirlar();
-    let bul = |alan: &str| {
+    let key = |field: &str| format!("{}.{}.{field}", set.name(), fan.name());
+    let s = lines();
+    let find = |field: &str| {
         s.iter()
-            .find(|(a, _)| *a == anahtar(alan))
-            .and_then(|(_, b)| dizi_coz(b))
+            .find(|(a, _)| *a == key(field))
+            .and_then(|(_, b)| parse_array(b))
     };
-    let mut e = Egri {
-        sicaklik: bul("temp").unwrap_or(temel.sicaklik),
-        yuzde: bul("yuzde").unwrap_or(temel.yuzde),
+    let mut e = Curve {
+        temp: find("temp").unwrap_or(base.temp),
+        percent: find("percent").unwrap_or(base.percent),
     };
-    // Kullanıcı ne yazarsa yazsın güvenlik kuralı yazma yolunda geçerli.
-    e.guvenlik_uygula();
+    // Whatever the user writes, the safety rule holds on the write path.
+    e.apply_safety();
     e
 }
 
-/// Eğriyi kaydet. Root gerekir.
-pub fn egri_kaydet(kume: EgriKumesi, fan: Fan, e: &Egri) -> io::Result<()> {
-    e.dogrula().map_err(io::Error::other)?;
-    std::fs::create_dir_all(AYAR_DIZINI)?;
-    let mut hepsi = satirlar();
-    for (alan, deger) in [
-        ("temp", dizi_yaz(&e.sicaklik)),
-        ("yuzde", dizi_yaz(&e.yuzde)),
+/// Save the curve. Requires root.
+pub fn save_curve(set: CurveSet, fan: Fan, e: &Curve) -> io::Result<()> {
+    e.validate().map_err(io::Error::other)?;
+    std::fs::create_dir_all(CONFIG_DIR)?;
+    let mut all = lines();
+    for (field, value) in [
+        ("temp", format_array(&e.temp)),
+        ("percent", format_array(&e.percent)),
     ] {
-        let anahtar = format!("{}.{}.{alan}", kume.ad(), fan.ad());
-        match hepsi.iter_mut().find(|(a, _)| *a == anahtar) {
-            Some(g) => g.1 = deger,
-            None => hepsi.push((anahtar, deger)),
+        let key = format!("{}.{}.{field}", set.name(), fan.name());
+        match all.iter_mut().find(|(a, _)| *a == key) {
+            Some(g) => g.1 = value,
+            None => all.push((key, value)),
         }
     }
-    let metin: String = std::iter::once(
-        "# gu fan eğrileri — `gu fan` ya da GUI düzenler.\n\
-         # <küme>.<fan>.temp  = 8 sıcaklık (°C, artan)\n\
-         # <küme>.<fan>.yuzde = 8 duty (%, azalmayan)\n\
-         # küme: quiet | balanced | performance | manuel\n\
-         # fan:   cpu | gpu\n\
-         # 70 °C üstünde (T-70)*1,2 asgari duty kuralı yazma yolunda zorlanır.\n"
+    let text: String = std::iter::once(
+        "# gu fan curves — edited by `gu fan` or the GUI.\n\
+         # <set>.<fan>.temp    = 8 temperatures (°C, increasing)\n\
+         # <set>.<fan>.percent = 8 duties (%, non-decreasing)\n\
+         # set: quiet | balanced | performance | manual\n\
+         # fan: cpu | gpu\n\
+         # Above 70 °C the (T-70)*1.2 minimum duty rule is enforced on the write path.\n"
             .to_string(),
     )
-    .chain(hepsi.iter().map(|(a, b)| format!("{a}={b}\n")))
+    .chain(all.iter().map(|(a, b)| format!("{a}={b}\n")))
     .collect();
-    std::fs::write(egri_dosyasi(), metin)
+    std::fs::write(curve_file(), text)
 }
 
-pub fn egri_sil(kume: EgriKumesi, fan: Fan) -> io::Result<()> {
-    let onek = format!("{}.{}.", kume.ad(), fan.ad());
-    let kalan: Vec<(String, String)> =
-        satirlar().into_iter().filter(|(a, _)| !a.starts_with(&onek)).collect();
-    let metin: String = kalan.iter().map(|(a, b)| format!("{a}={b}\n")).collect();
-    std::fs::write(egri_dosyasi(), metin)
+pub fn delete_curve(set: CurveSet, fan: Fan) -> io::Result<()> {
+    let prefix = format!("{}.{}.", set.name(), fan.name());
+    let remaining: Vec<(String, String)> =
+        lines().into_iter().filter(|(a, _)| !a.starts_with(&prefix)).collect();
+    let text: String = remaining.iter().map(|(a, b)| format!("{a}={b}\n")).collect();
+    std::fs::write(curve_file(), text)
 }
 
-/// Manuel kip açık mı — açıksa `gud` profilden bağımsız Manuel eğrisini uygular.
-pub fn manuel_mi() -> bool {
-    std::fs::read_to_string(mod_dosyasi())
-        .map(|s| s.trim() == "manuel")
+/// Is manual mode on — if so `gud` applies the Manual curve regardless of the profile.
+pub fn is_manual() -> bool {
+    std::fs::read_to_string(mode_file())
+        .map(|s| s.trim() == "manual")
         .unwrap_or(false)
 }
 
-pub fn manuel_ayarla(acik: bool) -> io::Result<()> {
-    std::fs::create_dir_all(AYAR_DIZINI)?;
-    std::fs::write(mod_dosyasi(), if acik { "manuel\n" } else { "oto\n" })
+pub fn set_manual(on: bool) -> io::Result<()> {
+    std::fs::create_dir_all(CONFIG_DIR)?;
+    std::fs::write(mode_file(), if on { "manual\n" } else { "auto\n" })
 }
 
-/// `gud`'un uygulayacağı küme: manuel kip açıksa Manuel, değilse profilinki.
-pub fn etkin_kume(p: Option<Profil>) -> EgriKumesi {
-    if manuel_mi() {
-        EgriKumesi::Manuel
+/// The set `gud` will apply: Manual if manual mode is on, otherwise the profile's.
+pub fn active_set(p: Option<Profile>) -> CurveSet {
+    if is_manual() {
+        CurveSet::Manual
     } else {
-        p.map(EgriKumesi::profilden).unwrap_or(EgriKumesi::Dengeli)
+        p.map(CurveSet::from_profile).unwrap_or(CurveSet::Balanced)
     }
 }
 
 #[cfg(test)]
-mod testler {
+mod tests {
     use super::*;
 
     #[test]
-    fn ceil_kafesi_round_tripte_kararli() {
-        // floor kafesi 101 değerin 95'ini bozuyordu; ceil hiçbirini bozmamalı.
-        let bozuk: Vec<u8> = (0..=100).filter(|&y| ham_yuzde(yuzde_ham(y)) != y).collect();
-        assert!(bozuk.is_empty(), "ceil kafesinde bozulan yüzdeler: {bozuk:?}");
+    fn ceil_lattice_is_stable_on_round_trip() {
+        // The floor lattice broke 95 of the 101 values; ceil must break none.
+        let broken: Vec<u8> = (0..=100).filter(|&y| raw_to_percent(percent_to_raw(y)) != y).collect();
+        assert!(broken.is_empty(), "percentages broken by the ceil lattice: {broken:?}");
     }
 
     #[test]
-    fn floor_kafesi_gercekten_bozuyor() {
-        // Eski kuralın neden yanlış olduğunun kanıtı — belgedeki iddianın testi.
+    fn floor_lattice_really_does_break_things() {
+        // Proof of why the old rule was wrong — the test of the claim in the document.
         let floor = |y: u8| ((y as u16 * 255) / 100) as u8;
-        let bozuk = (0..=100u8).filter(|&y| ham_yuzde(floor(y)) != y).count();
-        assert!(bozuk > 90, "floor kafesi 90'dan fazla değeri bozmalıydı, {bozuk} bozdu");
+        let broken = (0..=100u8).filter(|&y| raw_to_percent(floor(y)) != y).count();
+        assert!(broken > 90, "the floor lattice should have broken more than 90 values, it broke {broken}");
     }
 
     #[test]
-    fn guvenlik_kurali_yazma_yolunda() {
-        let mut e = Egri {
-            sicaklik: [0, 55, 60, 65, 70, 75, 80, 85],
-            yuzde: [0, 0, 0, 0, 0, 0, 0, 0],
+    fn safety_rule_on_the_write_path() {
+        let mut e = Curve {
+            temp: [0, 55, 60, 65, 70, 75, 80, 85],
+            percent: [0, 0, 0, 0, 0, 0, 0, 0],
         };
-        assert!(e.guvenlik_uygula());
-        // 70 °C ve altı serbest.
-        assert_eq!(e.yuzde[4], 0, "70 °C tam eşikte, zorlanmamalı");
+        assert!(e.apply_safety());
+        // 70 °C and below is free.
+        assert_eq!(e.percent[4], 0, "70 °C is exactly at the threshold, it must not be clamped");
         // 75 → (75-70)*1.2 = 6
-        assert_eq!(e.yuzde[5], 6);
+        assert_eq!(e.percent[5], 6);
         // 85 → (85-70)*1.2 = 18
-        assert_eq!(e.yuzde[7], 18);
+        assert_eq!(e.percent[7], 18);
     }
 
     #[test]
-    fn katlanmis_egri_reddediliyor() {
-        let e = Egri {
-            sicaklik: [0, 55, 50, 65, 70, 75, 80, 85],
-            yuzde: [0, 10, 20, 30, 40, 50, 60, 70],
+    fn folded_curve_is_rejected() {
+        let e = Curve {
+            temp: [0, 55, 50, 65, 70, 75, 80, 85],
+            percent: [0, 10, 20, 30, 40, 50, 60, 70],
         };
-        assert!(e.dogrula().is_err(), "azalan sıcaklık reddedilmeliydi");
+        assert!(e.validate().is_err(), "a decreasing temperature should have been rejected");
 
-        let e = Egri {
-            sicaklik: [0, 55, 60, 65, 70, 75, 80, 85],
-            yuzde: [0, 10, 5, 30, 40, 50, 60, 70],
+        let e = Curve {
+            temp: [0, 55, 60, 65, 70, 75, 80, 85],
+            percent: [0, 10, 5, 30, 40, 50, 60, 70],
         };
-        assert!(e.dogrula().is_err(), "azalan duty reddedilmeliydi");
+        assert!(e.validate().is_err(), "a decreasing duty should have been rejected");
     }
 
     #[test]
-    fn hazir_egriler_gecerli() {
-        for p in Profil::HEPSI {
+    fn preset_curves_are_valid() {
+        for p in Profile::ALL {
             for f in [Fan::Cpu, Fan::Gpu] {
-                let e = hazir(p, f);
-                assert!(e.dogrula().is_ok(), "{p:?}/{f:?}: {:?}", e.dogrula());
+                let e = preset(p, f);
+                assert!(e.validate().is_ok(), "{p:?}/{f:?}: {:?}", e.validate());
             }
         }
     }
 
     #[test]
-    fn hazir_egriler_guvenlik_kuralina_uyuyor() {
-        for p in Profil::HEPSI {
-            let mut e = hazir(p, Fan::Cpu);
+    fn preset_curves_obey_the_safety_rule() {
+        for p in Profile::ALL {
+            let mut e = preset(p, Fan::Cpu);
             assert!(
-                !e.guvenlik_uygula(),
-                "{p:?} hazır eğrisi güvenlik kuralını ihlal ediyor"
+                !e.apply_safety(),
+                "the {p:?} preset curve violates the safety rule"
             );
         }
     }
 
     #[test]
-    fn bosta_fabrikadan_sessiz() {
-        // Regresyon testi: ilk sürümde Balanced'ın ilk noktası %10'du ve boştaki
-        // fan 2698 → 3120 rpm'e ÇIKIYORDU. Projenin çıkış noktası "boşta dönen
-        // fanlar" olduğu için bu kabul edilemez.
-        let (fab_t, fab_y) = FABRIKA_QUIET_CPU;
-        for p in [Profil::Quiet, Profil::Balanced] {
-            let e = hazir(p, Fan::Cpu);
-            assert_eq!(e.yuzde[0], 0, "{p:?}: boşta (temp 0) duty sıfır olmalı");
-            // 55 °C civarında fabrikanın üstüne çıkmamalı.
-            let fab55 = fab_y[fab_t.iter().position(|&t| t >= 55).unwrap()];
+    fn quieter_than_the_factory_at_idle() {
+        // Regression test: in the first version Balanced's first point was 10% and the
+        // idle fan went from 2698 UP to 3120 rpm. Since the project started from "fans
+        // spinning at idle", that is unacceptable.
+        let (factory_t, factory_p) = FACTORY_QUIET_CPU;
+        for p in [Profile::Quiet, Profile::Balanced] {
+            let e = preset(p, Fan::Cpu);
+            assert_eq!(e.percent[0], 0, "{p:?}: duty at idle (temp 0) must be zero");
+            // Around 55 °C it must not go above the factory.
+            let factory55 = factory_p[factory_t.iter().position(|&t| t >= 55).unwrap()];
             assert!(
-                e.yuzde[1] <= fab55,
-                "{p:?}: 55 °C'de %{} > fabrika %{fab55}",
-                e.yuzde[1]
+                e.percent[1] <= factory55,
+                "{p:?}: {}% at 55 °C > factory {factory55}%",
+                e.percent[1]
             );
         }
     }
 
     #[test]
-    fn sessiz_performanstan_daha_sakin() {
-        // ⚠️ u32'ye genişlet: performans toplamı 426, u8'de taşıyor ve test
-        // sessizce yanlış sonuç veriyordu.
-        let topla = |e: &Egri| e.yuzde.iter().map(|&y| y as u32).sum::<u32>();
-        let s = topla(&hazir(Profil::Quiet, Fan::Cpu));
-        let d = topla(&hazir(Profil::Balanced, Fan::Cpu));
-        let p = topla(&hazir(Profil::Performance, Fan::Cpu));
-        assert!(s < d, "sessiz ({s}) dengeliden ({d}) sakin olmalı");
-        assert!(d < p, "dengeli ({d}) performanstan ({p}) sakin olmalı");
+    fn quiet_is_calmer_than_performance() {
+        // ⚠️ Widen to u32: the performance total is 426, it overflows u8 and the test
+        // was silently giving a wrong result.
+        let sum = |e: &Curve| e.percent.iter().map(|&y| y as u32).sum::<u32>();
+        let s = sum(&preset(Profile::Quiet, Fan::Cpu));
+        let d = sum(&preset(Profile::Balanced, Fan::Cpu));
+        let p = sum(&preset(Profile::Performance, Fan::Cpu));
+        assert!(s < d, "quiet ({s}) must be calmer than balanced ({d})");
+        assert!(d < p, "balanced ({d}) must be calmer than performance ({p})");
     }
 }

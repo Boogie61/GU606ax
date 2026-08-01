@@ -1,424 +1,496 @@
-//! `gu` — GU606AX kontrol aracı (Faz 1).
+//! `gu` — the GU606AX control tool (Phase 1).
 //!
-//! Kök yetkisi **gerekmez**: profil yazımı ppd, Aura asusd üzerinden gider,
-//! geri kalanı okuma.
+//! Root **is not required**: profile writes go through ppd, Aura through asusd,
+//! everything else is reading.
 
-mod ajan;
+mod agent;
 mod json;
 
-use gu_core::geribildirim::{Bildirim, GosterimSonucu, Ikon};
-use gu_core::kisayol::{self, Baglama, Tus};
-use gu_core::profil::{self, Profil};
-use gu_core::sensor::{self, Telemetri};
-use gu_core::{Aura, GucKaynagi, Sonuc, aura, ekran, niyet};
+use gu_core::feedback::{Icon, Notification, ShowResult};
+use gu_core::profile::{self, Profile};
+use gu_core::sensor::{self, Telemetry};
+use gu_core::shortcut::{self, Binding, Key};
+use gu_core::{Aura, Outcome, PowerSource, aura, display, intent};
 use std::process::ExitCode;
 
-const KULLANIM: &str = "\
-gu — GU606AX kontrol aracı
+const USAGE: &str = "\
+gu — GU606AX control tool
 
-KULLANIM
-    gu durum                          makinenin tam durumu
-    gu profil [ad|dongu]              güç profili (quiet|balanced|performance)
-    gu aura [mod|dongu|durum]         klavye aydınlatma efekti
-    gu aura renk <hex> [<hex2>]       efekt rengi (ff0000)
-    gu aura hiz|yon|parlaklik <d>     efekt hızı / yönü / parlaklık (0-3)
-    gu ekran [60|max|durum]           tazeleme hızı
-    gu kisayol kur|kaldir|durum       donanım tuşu bağlamaları
-    gu ajan [--kur|--kaldir|--tek]    güç kaynağı otomasyonu (systemd --user)
-    gu kural [<kaynak>.<alan>=<değer>]  otomasyon kuralları
-    gu fan [...]                      fan eğrileri (Sessiz/Dengeli/Performans/Manuel)
-    gu guc [tcc <n>]                  güç kolları; tcc yazma root ister
-    gu json                           tüm durum + kurallar (GUI bunu okur)
+USAGE
+    gu status                                  the machine's full state
+    gu profile [name|cycle]                    power profile (quiet|balanced|performance)
+    gu aura [mode|cycle|status]                keyboard lighting effect
+    gu aura color <hex> [<hex2>]               effect color (ff0000)
+    gu aura speed|direction|brightness <v>     effect speed / direction / brightness (0-3)
+    gu display [60|max|status]                 refresh rate
+    gu shortcut install|uninstall|status       hardware key bindings
+    gu agent [--install|--uninstall|--once]    power source automation (systemd --user)
+    gu rule [<source>.<field>=<value>]         automation rules
+    gu gpu [hybrid|integrated|mux]             GPU mode (through supergfxd)
+    gu fan [...]                               fan curves (Quiet/Balanced/Performance/Manual)
+    gu power [tcc <n>]                         power levers; the tcc write needs root
+    gu json                                    full state + rules (the GUI reads this)
 
-SEÇENEKLER
-    -q, --sessiz                      tek satır çıktı (kısayoldan çağrı için)
-    -b, --bildirim                    sonucu masaüstü bildirimi olarak da göster
-    -h, --yardim                      bu metin
+OPTIONS
+    -q, --quiet                        single-line output (for calls from a shortcut)
+    -b, --notify                       also show the result as a desktop notification
+    -h, --help                         this text
 
-TUŞLAR (xkbcli ile ölçüldü)
-    ROG   → XF86Launch1   → gu profil dongu
-    Fn+F4 → XF86Launch3   → gu aura dongu
-    Fn+F5/F2/F3 bağlanamaz — hid-asus onları HID seviyesinde yutuyor.
+KEYS (measured with xkbcli)
+    ROG   → XF86Launch1   → gu profile cycle
+    Fn+F4 → XF86Launch3   → gu aura cycle
+    Fn+F5/F2/F3 cannot be bound — hid-asus swallows them at the HID level.
 
-NOT
-    Her yazımdan sonra etki geri okumayla doğrulanır; komutun dönüş değeri
-    kanıt sayılmaz. Profil için teyit `throttle_thermal_policy`.";
+NOTE
+    After every write the effect is verified by reading back; a command's return
+    value does not count as proof. For the profile the confirmation is
+    `throttle_thermal_policy`.";
 
 fn main() -> ExitCode {
-    // `gu durum | head` EPIPE'ta panic ediyordu — Rust println! broken pipe'ta
-    // panikliyor ve std'de bunu kapatmanın kararlı bir yolu yok.
-    // SIGPIPE'ı varsayılana döndürmek doğru CLI davranışı: süreç sessizce biter.
+    // `gu status | head` used to panic on EPIPE — Rust's println! panics on a
+    // broken pipe and std has no stable way to turn that off.
+    // Restoring SIGPIPE to the default is the correct CLI behavior: the process
+    // ends silently.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let sessiz = bayrak(&argv, "-q", "--sessiz");
-    let bildirimli = bayrak(&argv, "-b", "--bildirim");
+    let quiet = flag(&argv, "-q", "--quiet");
+    let notify = flag(&argv, "-b", "--notify");
     let arg: Vec<&str> = argv
         .iter()
         .map(String::as_str)
         .filter(|a| !a.starts_with('-'))
         .collect();
 
-    if bayrak(&argv, "-h", "--yardim") || arg.first() == Some(&"help") {
-        println!("{KULLANIM}");
+    if flag(&argv, "-h", "--help") || arg.first() == Some(&"help") {
+        println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
 
     match arg.first().copied() {
-        None | Some("durum") => {
-            durum();
+        None | Some("status") => {
+            status();
             ExitCode::SUCCESS
         }
-        Some("profil") => komut_profil(arg.get(1).copied(), sessiz, bildirimli),
-        Some("aura") => komut_aura(arg.get(1).copied(), arg.get(2..).unwrap_or(&[]), sessiz, bildirimli),
-        Some("ekran") => komut_ekran(arg.get(1).copied(), sessiz),
-        Some("kisayol") => komut_kisayol(arg.get(1).copied()),
-        Some("kural") => komut_kural(&arg[1..]),
-        Some("fan") => komut_fan(arg.get(1..).unwrap_or(&[])),
-        Some("guc") => komut_guc(arg.get(1..).unwrap_or(&[])),
+        Some("profile") => cmd_profile(arg.get(1).copied(), quiet, notify),
+        Some("aura") => cmd_aura(arg.get(1).copied(), arg.get(2..).unwrap_or(&[]), quiet, notify),
+        Some("display") => cmd_display(arg.get(1).copied(), quiet),
+        Some("shortcut") => cmd_shortcut(arg.get(1).copied()),
+        Some("rule") => cmd_rule(&arg[1..]),
+        Some("gpu") => cmd_gpu(arg.get(1).copied(), argv.iter().any(|a| a == "--confirm")),
+        Some("fan") => cmd_fan(arg.get(1..).unwrap_or(&[])),
+        Some("power") => cmd_power(arg.get(1..).unwrap_or(&[])),
         Some("json") => {
-            println!("{}", serde_json::to_string_pretty(&json::dokum()).unwrap_or_default());
+            println!("{}", serde_json::to_string_pretty(&json::dump()).unwrap_or_default());
             ExitCode::SUCCESS
         }
-        Some("ajan") => ExitCode::from(match argv.iter().find(|a| a.starts_with("--")).map(String::as_str) {
-            Some("--kur") => ajan::kur() as u8,
-            Some("--kaldir") => ajan::kaldir() as u8,
-            Some("--tek") => ajan::calistir(true) as u8,
-            _ => ajan::calistir(false) as u8,
+        Some("agent") => ExitCode::from(match argv.iter().find(|a| a.starts_with("--")).map(String::as_str) {
+            Some("--install") => agent::install() as u8,
+            Some("--uninstall") => agent::uninstall() as u8,
+            Some("--once") => agent::run(true) as u8,
+            _ => agent::run(false) as u8,
         }),
-        Some(baska) => {
-            eprintln!("bilinmeyen komut: {baska}\n\n{KULLANIM}");
+        Some(other) => {
+            eprintln!("unknown command: {other}\n\n{USAGE}");
             ExitCode::from(2)
         }
     }
 }
 
-fn bayrak(argv: &[String], kisa: &str, uzun: &str) -> bool {
-    argv.iter().any(|a| a == kisa || a == uzun)
+fn flag(argv: &[String], short: &str, long: &str) -> bool {
+    argv.iter().any(|a| a == short || a == long)
 }
 
-fn bildir(ozet: &str, govde: &str, ikon: Ikon, kanal: &str) {
-    let Ok(b) = Bildirim::baglan() else { return };
-    let onceki = niyet::bildirim_id(kanal);
-    if let GosterimSonucu::Kabul(id) = b.goster(ozet, govde, ikon, onceki) {
-        niyet::bildirim_id_yaz(kanal, id);
+fn notify(summary: &str, body: &str, icon: Icon, channel: &str) {
+    let Ok(n) = Notification::connect() else { return };
+    let previous = intent::notification_id(channel);
+    if let ShowResult::Accepted(id) = n.show(summary, body, icon, previous) {
+        intent::write_notification_id(channel, id);
     }
 }
 
-// ---------------------------------------------------------------- profil
-fn komut_profil(hedef: Option<&str>, sessiz: bool, bildirimli: bool) -> ExitCode {
-    let etkin = profil::etkin();
+// ---------------------------------------------------------------- profile
+fn cmd_profile(target: Option<&str>, quiet: bool, notify: bool) -> ExitCode {
+    let active = profile::active();
 
-    let Some(istek) = hedef else {
-        match etkin {
+    let Some(request) = target else {
+        match active {
             Some(p) => println!("{p}"),
             None => {
-                eprintln!("etkin profil okunamadı (throttle_thermal_policy yok)");
+                eprintln!("could not read the active profile (no throttle_thermal_policy)");
                 return ExitCode::FAILURE;
             }
         }
         return ExitCode::SUCCESS;
     };
 
-    let p = if istek == "dongu" || istek == "döngü" {
-        // Niyet kilidi: uçuştaki bir geçiş varsa ondan devam et, ttp'den değil.
-        let taban = niyet::oku("profil")
-            .and_then(|s| Profil::ayristir(&s))
-            .or(etkin)
-            .unwrap_or(Profil::Balanced);
-        taban.sonraki()
+    let p = if request == "cycle" {
+        // Intent lock: if a transition is in flight, continue from it, not from ttp.
+        let base = intent::read("profile")
+            .and_then(|s| Profile::parse(&s))
+            .or(active)
+            .unwrap_or(Profile::Balanced);
+        base.next()
     } else {
-        match Profil::ayristir(istek) {
+        match Profile::parse(request) {
             Some(p) => p,
             None => {
-                eprintln!("bilinmeyen profil: {istek} (quiet|balanced|performance|dongu)");
+                eprintln!("unknown profile: {request} (quiet|balanced|performance|cycle)");
                 return ExitCode::from(2);
             }
         }
     };
-    niyet::yaz("profil", p.ad());
+    intent::write("profile", p.name());
 
-    let kaynak = GucKaynagi::algila();
-    if p == Profil::Performance && !kaynak.turbo_serbest() && !sessiz {
-        eprintln!("uyarı: kaynak {kaynak} — bu kaynakta turbo anlamlı değil");
+    let source = PowerSource::detect();
+    if p == Profile::Performance && !source.turbo_allowed() && !quiet {
+        eprintln!("warning: source {source} — turbo is not meaningful on this source");
     }
 
-    let sonuc = profil::uygula(p, 400);
+    let result = profile::apply(p, 400);
 
-    if bildirimli {
-        let ikon = match p {
-            Profil::Quiet => Ikon::Sessiz,
-            Profil::Balanced => Ikon::Dengeli,
-            Profil::Performance => Ikon::Performans,
+    if notify {
+        let icon = match p {
+            Profile::Quiet => Icon::Quiet,
+            Profile::Balanced => Icon::Balanced,
+            Profile::Performance => Icon::Performance,
         };
-        let t = Telemetri::topla();
-        let govde = match (t.pil_yuzde, sonuc.basarili()) {
-            (Some(y), true) => format!("{kaynak} · pil %{y}"),
-            (_, false) => format!("{}", sonuc),
-            (None, true) => format!("{kaynak}"),
+        let t = Telemetry::collect();
+        let body = match (t.battery_percent, result.is_success()) {
+            (Some(y), true) => format!("{source} · battery {y}%"),
+            (_, false) => format!("{}", result),
+            (None, true) => format!("{source}"),
         };
-        bildir(p.turkce(), &govde, ikon, "profil-bildirim");
+        crate::notify(p.label(), &body, icon, "profile-notification");
     }
 
-    if sessiz {
-        println!("{} {}", sonuc.isaret(), p.turkce());
+    if quiet {
+        println!("{} {}", result.symbol(), p.label());
     } else {
-        println!("{} {} — {}", sonuc.isaret(), p.turkce(), sonuc);
-        if let Sonuc::GeriAlindi { fail, .. } = &sonuc {
-            eprintln!("  ayarı ezen aday: {fail}");
+        println!("{} {} — {}", result.symbol(), p.label(), result);
+        if let Outcome::Reverted { culprit, .. } = &result {
+            eprintln!("  culprit that overwrote the setting: {culprit}");
         }
     }
 
-    if sonuc.basarili() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    if result.is_success() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 // ---------------------------------------------------------------- aura
-fn komut_aura(istek: Option<&str>, ek: &[&str], sessiz: bool, bildirimli: bool) -> ExitCode {
-    let a = match Aura::baglan() {
+fn cmd_aura(request: Option<&str>, extra: &[&str], quiet: bool, notify: bool) -> ExitCode {
+    let a = match Aura::connect() {
         Ok(a) => a,
         Err(_) => {
-            eprintln!("asusd Aura nesnesi bulunamadı (asusd çalışıyor mu?)");
+            eprintln!("the asusd Aura object was not found (is asusd running?)");
             return ExitCode::FAILURE;
         }
     };
 
-    match istek {
-        None | Some("durum") => {
-            let m = a.mod_no().unwrap_or(0);
-            let d = a.desteklenen().unwrap_or_default();
-            println!("mod        {} ({})", aura::mod_adi(m), m);
+    match request {
+        None | Some("status") => {
+            let m = a.mode_num().unwrap_or(0);
+            let d = a.supported().unwrap_or_default();
+            println!("mode       {} ({})", aura::mode_name(m), m);
             println!(
-                "desteklenen {}",
+                "supported  {}",
                 d.iter()
-                    .map(|&n| format!("{} ({n})", aura::mod_adi(n)))
+                    .map(|&n| format!("{} ({n})", aura::mode_name(n)))
                     .collect::<Vec<_>>()
                     .join(", ")
             );
             if d.len() <= 1 {
                 eprintln!(
-                    "\nuyarı: tek mod — /etc/asusd/asusd_user_ledmodes.ron eksik olabilir"
+                    "\nwarning: a single mode — /etc/asusd/asusd_user_ledmodes.ron may be missing"
                 );
             }
-            if let Ok(e) = a.efekt() {
-                print!("renk       #{}", aura::hex_yaz(e.renk1));
-                if aura::iki_renkli(e.mod_no) {
-                    print!("  ikinci #{}", aura::hex_yaz(e.renk2));
+            if let Ok(e) = a.effect() {
+                print!("color      #{}", aura::format_hex(e.color1));
+                if aura::is_two_color(e.mode_num) {
+                    print!("  second #{}", aura::format_hex(e.color2));
                 }
                 println!();
-                if aura::hizli(e.mod_no) {
-                    println!("hız/yön    {} / {}", e.hiz, e.yon);
+                if aura::uses_speed(e.mode_num) {
+                    println!("speed/dir  {} / {}", e.speed, e.direction);
                 }
             }
-            println!("parlaklık  {}/3", a.parlaklik().unwrap_or(0));
+            println!("brightness {}/3", a.brightness().unwrap_or(0));
             ExitCode::SUCCESS
         }
-        Some("dongu") | Some("döngü") => match a.dongu() {
-            Ok(yeni) => {
-                let ad = aura::mod_adi(yeni);
-                if bildirimli {
-                    bildir("Klavye aydınlatma", &ad, Ikon::Aura, "aura-bildirim");
+        Some("cycle") => match a.cycle() {
+            Ok(new_mode) => {
+                let name = aura::mode_name(new_mode);
+                if notify {
+                    crate::notify("Keyboard lighting", &name, Icon::Aura, "aura-notification");
                 }
-                println!("{}{ad}", if sessiz { "" } else { "✔ " });
+                println!("{}{name}", if quiet { "" } else { "✔ " });
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("efekt değiştirilemedi: {e}");
+                eprintln!("could not change the effect: {e}");
                 ExitCode::FAILURE
             }
         },
-        Some("renk") => {
-            let hexler: Vec<&str> = ek.iter().copied().collect();
-            let r1 = hexler.first().and_then(|h| aura::hex_coz(h));
-            let r2 = hexler.get(1).and_then(|h| aura::hex_coz(h));
-            if r1.is_none() && r2.is_none() {
-                eprintln!("kullanım: gu aura renk <ff0000> [<0000ff>]");
+        Some("color") => {
+            let hexes: Vec<&str> = extra.iter().copied().collect();
+            let c1 = hexes.first().and_then(|h| aura::parse_hex(h));
+            let c2 = hexes.get(1).and_then(|h| aura::parse_hex(h));
+            if c1.is_none() && c2.is_none() {
+                eprintln!("usage: gu aura color <ff0000> [<0000ff>]");
                 return ExitCode::from(2);
             }
-            match a.renk_ayarla(r1, r2) {
+            match a.set_color(c1, c2) {
                 Ok(e) => {
-                    // renk_ayarla yazdıktan sonra hedefe ulaşana kadar yokluyor;
-                    // dönen değer GERÇEKTEN okunan efekt.
-                    let tuttu = r1.is_none_or(|r| r == e.renk1) && r2.is_none_or(|r| r == e.renk2);
+                    // set_color polls after the write until it reaches the target;
+                    // the returned value is the effect that was REALLY read.
+                    let applied = c1.is_none_or(|r| r == e.color1) && c2.is_none_or(|r| r == e.color2);
                     println!(
-                        "{} {} · renk #{}",
-                        if tuttu { "✔" } else { "✘ ETKİ YOK —" },
-                        aura::mod_adi(e.mod_no),
-                        aura::hex_yaz(e.renk1)
+                        "{} {} · color #{}",
+                        if applied { "✔" } else { "✘ NO EFFECT —" },
+                        aura::mode_name(e.mode_num),
+                        aura::format_hex(e.color1)
                     );
-                    if aura::iki_renkli(e.mod_no) {
-                        println!("  ikinci renk #{}", aura::hex_yaz(e.renk2));
+                    if aura::is_two_color(e.mode_num) {
+                        println!("  second color #{}", aura::format_hex(e.color2));
                     }
-                    if tuttu { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+                    if applied { ExitCode::SUCCESS } else { ExitCode::FAILURE }
                 }
                 Err(e) => {
-                    eprintln!("renk ayarlanamadı: {e}");
+                    eprintln!("could not set the color: {e}");
                     ExitCode::FAILURE
                 }
             }
         }
-        Some("hiz") | Some("hız") => {
-            let Some(v) = ek.first() else {
-                eprintln!("kullanım: gu aura hiz <Low|Med|High>");
+        Some("speed") => {
+            let Some(v) = extra.first() else {
+                eprintln!("usage: gu aura speed <Low|Med|High>");
                 return ExitCode::from(2);
             };
-            let esle = aura::HIZLAR.iter().find(|h| h.eq_ignore_ascii_case(v));
-            match esle {
-                Some(h) => match a.hiz_ayarla(h) {
-                    Ok(e) => { println!("✔ hız {}", e.hiz); ExitCode::SUCCESS }
+            let matched = aura::SPEEDS.iter().find(|h| h.eq_ignore_ascii_case(v));
+            match matched {
+                Some(h) => match a.set_speed(h) {
+                    Ok(e) => { println!("✔ speed {}", e.speed); ExitCode::SUCCESS }
                     Err(e) => { eprintln!("{e}"); ExitCode::FAILURE }
                 },
-                None => { eprintln!("hız: {}", aura::HIZLAR.join("|")); ExitCode::from(2) }
+                None => { eprintln!("speed: {}", aura::SPEEDS.join("|")); ExitCode::from(2) }
             }
         }
-        Some("yon") | Some("yön") => {
-            let Some(v) = ek.first() else {
-                eprintln!("kullanım: gu aura yon <{}>", aura::YONLER.join("|"));
+        Some("direction") => {
+            let Some(v) = extra.first() else {
+                eprintln!("usage: gu aura direction <{}>", aura::DIRECTIONS.join("|"));
                 return ExitCode::from(2);
             };
-            match aura::YONLER.iter().find(|y| y.eq_ignore_ascii_case(v)) {
-                Some(y) => match a.yon_ayarla(y) {
-                    Ok(e) => { println!("✔ yön {}", e.yon); ExitCode::SUCCESS }
+            match aura::DIRECTIONS.iter().find(|y| y.eq_ignore_ascii_case(v)) {
+                Some(y) => match a.set_direction(y) {
+                    Ok(e) => { println!("✔ direction {}", e.direction); ExitCode::SUCCESS }
                     Err(e) => { eprintln!("{e}"); ExitCode::FAILURE }
                 },
-                None => { eprintln!("yön: {}", aura::YONLER.join("|")); ExitCode::from(2) }
+                None => { eprintln!("direction: {}", aura::DIRECTIONS.join("|")); ExitCode::from(2) }
             }
         }
-        Some("parlaklik") | Some("parlaklık") => {
-            let Some(v) = ek.first().and_then(|v| v.parse::<u32>().ok()) else {
-                eprintln!("kullanım: gu aura parlaklik <0-3>");
+        Some("brightness") => {
+            let Some(v) = extra.first().and_then(|v| v.parse::<u32>().ok()) else {
+                eprintln!("usage: gu aura brightness <0-3>");
                 return ExitCode::from(2);
             };
-            match a.parlaklik_ayarla(v) {
+            match a.set_brightness(v) {
                 Ok(()) => {
-                    println!("✔ parlaklık {}/3", a.parlaklik().unwrap_or(v));
+                    println!("✔ brightness {}/3", a.brightness().unwrap_or(v));
                     ExitCode::SUCCESS
                 }
                 Err(e) => { eprintln!("{e}"); ExitCode::FAILURE }
             }
         }
         Some(n) => match n.parse::<u32>() {
-            Ok(m) => match a.mod_ayarla(m) {
+            Ok(m) => match a.set_mode(m) {
                 Ok(()) => {
-                    println!("✔ {}", aura::mod_adi(m));
+                    println!("✔ {}", aura::mode_name(m));
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("mod {m} ayarlanamadı: {e}");
+                    eprintln!("could not set mode {m}: {e}");
                     ExitCode::FAILURE
                 }
             },
             Err(_) => {
-                eprintln!("kullanım: gu aura [durum|dongu|<mod numarası>]");
+                eprintln!("usage: gu aura [status|cycle|<mode number>]");
                 ExitCode::from(2)
             }
         },
     }
 }
 
-// ---------------------------------------------------------------- fan eğrisi
-fn komut_fan(arg: &[&str]) -> ExitCode {
-    use gu_core::fan::{self, EgriKumesi, Fan};
+// ---------------------------------------------------------------- GPU mode
+fn cmd_gpu(request: Option<&str>, confirmed: bool) -> ExitCode {
+    use gu_core::gpu::{Gpu, GpuMode};
 
-    let dizi = |a: &[u8; fan::NOKTA]| {
+    let g = match Gpu::connect() {
+        Ok(g) => g,
+        Err(_) => {
+            eprintln!("supergfxd was not found (systemctl status supergfxd)");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let Some(request) = request else {
+        let now = g.mode().unwrap_or(GpuMode::Other(99));
+        println!("mode       {} ({})", now.label(), now.name());
+        println!("           {}", now.description());
+        if let Ok(d) = g.supported() {
+            println!(
+                "supported  {}",
+                d.iter().map(|m| m.name()).collect::<Vec<_>>().join(", ")
+            );
+        }
+        if let Ok(Some(b)) = g.pending_mode() {
+            println!("⏳ pending {} — {}", b.label(),
+                g.pending_action().map(|e| e.label()).unwrap_or(""));
+        }
+        println!(
+            "supergfxd  {} · {}",
+            g.version().unwrap_or_default(),
+            g.vendor().unwrap_or_default()
+        );
+        return ExitCode::SUCCESS;
+    };
+
+    let Some(m) = GpuMode::parse(request) else {
+        eprintln!("mode: hybrid | integrated | mux");
+        return ExitCode::from(2);
+    };
+    if let Ok(d) = g.supported()
+        && !d.contains(&m)
+    {
+        eprintln!("{} is not supported on this machine", m.label());
+        return ExitCode::FAILURE;
+    }
+    if m.is_risky() && !confirmed {
+        eprintln!("⚠ {} is RISKY.", m.label());
+        eprintln!("  MUX was tried on this machine and the screen stayed dark; recovery");
+        eprintln!("  is hard because it needs a screen. If you still want it:");
+        eprintln!("      gu gpu mux --confirm");
+        return ExitCode::from(2);
+    }
+
+    match g.set_mode(m) {
+        Ok(e) => {
+            println!("✔ {} requested", m.label());
+            let t = e.label();
+            if !t.is_empty() {
+                println!("  ⏳ {t}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("could not change it: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+// ---------------------------------------------------------------- fan curve
+fn cmd_fan(arg: &[&str]) -> ExitCode {
+    use gu_core::fan::{self, CurveSet, Fan};
+
+    let array = |a: &[u8; fan::POINTS]| {
         a.iter().map(|v| format!("{v:>4}")).collect::<Vec<_>>().join("")
     };
 
     match arg {
-        [] | ["durum"] => {
+        [] | ["status"] => {
             println!(
-                "kip: {}   (manuel = profilden bağımsız tek eğri)",
-                if fan::manuel_mi() { "MANUEL" } else { "otomatik" }
+                "mode: {}   (manual = a single curve independent of the profile)",
+                if fan::is_manual() { "MANUAL" } else { "automatic" }
             );
-            println!("etkin küme: {}", fan::etkin_kume(profil::etkin()).turkce());
-            for k in EgriKumesi::HEPSI {
-                println!("\n{}", k.turkce());
+            println!("active set: {}", fan::active_set(profile::active()).label());
+            for k in CurveSet::ALL {
+                println!("\n{}", k.label());
                 for f in [Fan::Cpu, Fan::Gpu] {
-                    let e = fan::egri(k, f);
-                    println!("  {} °C:{}", f.ad(), dizi(&e.sicaklik));
-                    println!("  {}  %:{}", " ".repeat(f.ad().len() - 1), dizi(&e.yuzde));
+                    let e = fan::curve(k, f);
+                    println!("  {} °C:{}", f.name(), array(&e.temp));
+                    println!("  {}  %:{}", " ".repeat(f.name().len() - 1), array(&e.percent));
                 }
             }
-            println!("\nDeğiştirmek:  sudo gu fan <küme> <cpu|gpu> <8 sıcaklık> <8 yüzde>");
-            println!("Örnek:        sudo gu fan manuel cpu 0,55,60,65,70,75,80,85 0,5,15,25,35,50,70,90");
-            println!("Kip:          sudo gu fan mod manuel   |   sudo gu fan mod oto");
+            println!("\nTo change:  sudo gu fan <set> <cpu|gpu> <8 temperatures> <8 percents>");
+            println!("Example:    sudo gu fan manual cpu 0,55,60,65,70,75,80,85 0,5,15,25,35,50,70,90");
+            println!("Mode:       sudo gu fan mode manual   |   sudo gu fan mode auto");
             ExitCode::SUCCESS
         }
-        ["mod", m] => {
-            let manuel = match *m {
-                "manuel" | "manual" => true,
-                "oto" | "otomatik" | "auto" => false,
+        ["mode", m] => {
+            let manual = match *m {
+                "manual" => true,
+                "auto" => false,
                 _ => {
-                    eprintln!("kip: manuel | oto");
+                    eprintln!("mode: manual | auto");
                     return ExitCode::from(2);
                 }
             };
-            match fan::manuel_ayarla(manuel) {
+            match fan::set_manual(manual) {
                 Ok(()) => {
-                    println!("✔ kip: {}", if manuel { "MANUEL" } else { "otomatik" });
-                    println!("  gud bir sonraki turda uygular (≤10 sn)");
+                    println!("✔ mode: {}", if manual { "MANUAL" } else { "automatic" });
+                    println!("  gud applies it on the next round (≤10 s)");
                     ExitCode::SUCCESS
                 }
-                Err(e) => { eprintln!("yazılamadı: {e} (sudo gerekli olabilir)"); ExitCode::FAILURE }
+                Err(e) => { eprintln!("could not write: {e} (sudo may be required)"); ExitCode::FAILURE }
             }
         }
-        ["sifirla", k, f] => {
-            let (Some(k), Some(f)) = (EgriKumesi::ayristir(k), fan_coz(f)) else {
-                eprintln!("kullanım: sudo gu fan sifirla <küme> <cpu|gpu>");
+        ["reset", k, f] => {
+            let (Some(k), Some(f)) = (CurveSet::parse(k), parse_fan(f)) else {
+                eprintln!("usage: sudo gu fan reset <set> <cpu|gpu>");
                 return ExitCode::from(2);
             };
-            match fan::egri_sil(k, f) {
-                Ok(()) => { println!("✔ {} / {} varsayılana döndü", k.turkce(), f.ad()); ExitCode::SUCCESS }
-                Err(e) => { eprintln!("{e} (sudo gerekli olabilir)"); ExitCode::FAILURE }
+            match fan::delete_curve(k, f) {
+                Ok(()) => { println!("✔ {} / {} returned to the default", k.label(), f.name()); ExitCode::SUCCESS }
+                Err(e) => { eprintln!("{e} (sudo may be required)"); ExitCode::FAILURE }
             }
         }
         [k, f] => {
-            let (Some(k), Some(f)) = (EgriKumesi::ayristir(k), fan_coz(f)) else {
-                eprintln!("küme: quiet|balanced|performance|manuel · fan: cpu|gpu");
+            let (Some(k), Some(f)) = (CurveSet::parse(k), parse_fan(f)) else {
+                eprintln!("set: quiet|balanced|performance|manual · fan: cpu|gpu");
                 return ExitCode::from(2);
             };
-            let e = fan::egri(k, f);
-            println!("{} / {}", k.turkce(), f.ad());
-            println!("  °C:{}", dizi(&e.sicaklik));
-            println!("   %:{}", dizi(&e.yuzde));
+            let e = fan::curve(k, f);
+            println!("{} / {}", k.label(), f.name());
+            println!("  °C:{}", array(&e.temp));
+            println!("   %:{}", array(&e.percent));
             ExitCode::SUCCESS
         }
-        [k, f, temp, yuzde] => {
-            let (Some(k), Some(f)) = (EgriKumesi::ayristir(k), fan_coz(f)) else {
-                eprintln!("küme: quiet|balanced|performance|manuel · fan: cpu|gpu");
+        [k, f, temp, percent] => {
+            let (Some(k), Some(f)) = (CurveSet::parse(k), parse_fan(f)) else {
+                eprintln!("set: quiet|balanced|performance|manual · fan: cpu|gpu");
                 return ExitCode::from(2);
             };
-            let (Some(t), Some(y)) = (sekizli(temp), sekizli(yuzde)) else {
-                eprintln!("sıcaklık ve yüzde 8'er değer olmalı, virgülle ayrılmış");
+            let (Some(t), Some(y)) = (parse_eight(temp), parse_eight(percent)) else {
+                eprintln!("temperature and percent must be 8 values each, comma separated");
                 return ExitCode::from(2);
             };
-            let mut e = fan::Egri { sicaklik: t, yuzde: y };
-            let zorlandi = e.guvenlik_uygula();
-            if let Err(h) = e.dogrula() {
-                eprintln!("geçersiz eğri: {h}");
+            let mut e = fan::Curve { temp: t, percent: y };
+            let clamped = e.apply_safety();
+            if let Err(h) = e.validate() {
+                eprintln!("invalid curve: {h}");
                 return ExitCode::from(2);
             }
-            match fan::egri_kaydet(k, f, &e) {
+            match fan::save_curve(k, f, &e) {
                 Ok(()) => {
-                    println!("✔ {} / {} kaydedildi", k.turkce(), f.ad());
-                    println!("  °C:{}", dizi(&e.sicaklik));
-                    println!("   %:{}", dizi(&e.yuzde));
-                    if zorlandi {
-                        println!("  ⚠ 70 °C üstü noktalar (T−70)×1,2 güvenlik kuralıyla yükseltildi");
+                    println!("✔ {} / {} saved", k.label(), f.name());
+                    println!("  °C:{}", array(&e.temp));
+                    println!("   %:{}", array(&e.percent));
+                    if clamped {
+                        println!("  ⚠ points above 70 °C were raised by the (T−70)×1.2 safety rule");
                     }
-                    println!("  gud bir sonraki turda uygular (≤10 sn)");
+                    println!("  gud applies it on the next round (≤10 s)");
                     ExitCode::SUCCESS
                 }
-                Err(e) => { eprintln!("{e} (sudo gerekli olabilir)"); ExitCode::FAILURE }
+                Err(e) => { eprintln!("{e} (sudo may be required)"); ExitCode::FAILURE }
             }
         }
         _ => {
-            eprintln!("kullanım: gu fan [durum | <küme> <fan> [<8 °C> <8 %>] | mod <manuel|oto> | sifirla <küme> <fan>]");
+            eprintln!("usage: gu fan [status | <set> <fan> [<8 °C> <8 %>] | mode <manual|auto> | reset <set> <fan>]");
             ExitCode::from(2)
         }
     }
 }
 
-fn fan_coz(s: &str) -> Option<gu_core::fan::Fan> {
+fn parse_fan(s: &str) -> Option<gu_core::fan::Fan> {
     match s.trim().to_ascii_lowercase().as_str() {
         "cpu" => Some(gu_core::fan::Fan::Cpu),
         "gpu" => Some(gu_core::fan::Fan::Gpu),
@@ -426,138 +498,138 @@ fn fan_coz(s: &str) -> Option<gu_core::fan::Fan> {
     }
 }
 
-fn sekizli(s: &str) -> Option<[u8; gu_core::fan::NOKTA]> {
+fn parse_eight(s: &str) -> Option<[u8; gu_core::fan::POINTS]> {
     let v: Vec<u8> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-    (v.len() == gu_core::fan::NOKTA).then(|| {
-        let mut a = [0u8; gu_core::fan::NOKTA];
+    (v.len() == gu_core::fan::POINTS).then(|| {
+        let mut a = [0u8; gu_core::fan::POINTS];
         a.copy_from_slice(&v);
         a
     })
 }
 
-// ---------------------------------------------------------------- güç kolları
-fn komut_guc(arg: &[&str]) -> ExitCode {
-    use gu_core::kol;
+// ---------------------------------------------------------------- power levers
+fn cmd_power(arg: &[&str]) -> ExitCode {
+    use gu_core::lever;
 
     if arg.first() == Some(&"tcc") {
-        let Some(t) = kol::tcc_offset() else {
-            eprintln!("TCC Offset düğümü yok");
+        let Some(t) = lever::tcc_offset() else {
+            eprintln!("there is no TCC Offset node");
             return ExitCode::FAILURE;
         };
         let Some(v) = arg.get(1) else {
-            println!("TCC Offset: {} / {}", t.simdiki, t.azami);
-            println!("  yükseltmek = sıcaklık tavanını düşürmek = daha sessiz");
-            println!("  kullanım: sudo gu guc tcc <0..{}>", kol::TCC_MAKUL_AZAMI);
+            println!("TCC Offset: {} / {}", t.current, t.max);
+            println!("  raising it = lowering the temperature ceiling = quieter");
+            println!("  usage: sudo gu power tcc <0..{}>", lever::TCC_REASONABLE_MAX);
             return ExitCode::SUCCESS;
         };
         let Ok(n) = v.parse::<i64>() else {
-            eprintln!("sayı bekleniyordu: {v}");
+            eprintln!("a number was expected: {v}");
             return ExitCode::from(2);
         };
-        if n > kol::TCC_MAKUL_AZAMI {
+        if n > lever::TCC_REASONABLE_MAX {
             eprintln!(
-                "⚠ {n}, makul üst sınır {}'in üstünde — tavanı bu kadar düşürmek\n\
-                 makineyi sürekli kısılmada tutar. max_state {} olması bunun\n\
-                 güvenli olduğu anlamına gelmiyor.",
-                kol::TCC_MAKUL_AZAMI,
-                t.azami
+                "⚠ {n} is above the reasonable upper bound of {} — lowering the ceiling\n\
+                 that far keeps the machine permanently throttled. max_state being {}\n\
+                 does not mean this is safe.",
+                lever::TCC_REASONABLE_MAX,
+                t.max
             );
             return ExitCode::from(2);
         }
-        return match kol::tcc_yaz(n) {
+        return match lever::tcc_write(n) {
             Ok(()) => {
-                // ETKİ teyidi: geri oku. Gerçek etki yük altında ölçülür.
-                let geri = kol::tcc_offset().map(|t| t.simdiki);
-                if geri == Some(n) {
-                    println!("✔ TCC Offset {} → {n}", t.simdiki);
-                    println!("  etki teyidi yük altında: ./testler/f6-tcc.sh");
+                // EFFECT confirmation: read back. The real effect is measured under load.
+                let readback = lever::tcc_offset().map(|t| t.current);
+                if readback == Some(n) {
+                    println!("✔ TCC Offset {} → {n}", t.current);
+                    println!("  effect confirmation under load: ./tests/f6-tcc.sh");
                     ExitCode::SUCCESS
                 } else {
-                    println!("✘ yazıldı ama geri okuma {geri:?} — ETKİ YOK");
+                    println!("✘ written but the read-back is {readback:?} — NO EFFECT");
                     ExitCode::FAILURE
                 }
             }
             Err(e) => {
-                eprintln!("yazılamadı: {e}");
+                eprintln!("could not write: {e}");
                 if unsafe { libc::geteuid() } != 0 {
-                    eprintln!("  (root gerekiyor: sudo gu guc tcc {n})");
+                    eprintln!("  (root is required: sudo gu power tcc {n})");
                 }
                 ExitCode::FAILURE
             }
         };
     }
     if let Some(b) = arg.first() {
-        eprintln!("bilinmeyen alt komut: {b} (tcc)");
+        eprintln!("unknown subcommand: {b} (tcc)");
         return ExitCode::from(2);
     }
 
     println!("RAPL");
-    for b in kol::rapl_bolgeleri() {
+    for b in lever::rapl_zones() {
         println!(
-            "  {:<16} {:<10} enerji: {}",
-            b.denetleyici,
-            b.ad,
-            if b.enerji_okunabilir { "okunabilir" } else { "0400 — root" }
+            "  {:<16} {:<10} energy: {}",
+            b.control_type,
+            b.name,
+            if b.energy_readable { "readable" } else { "0400 — root" }
         );
-        for k in &b.kisitlar {
-            let p = k.pencere_us.map(|w| format!("{:.1} s", w as f64 / 1e6)).unwrap_or("-".into());
-            let not = match k.ad.as_str() {
-                "long_term" => "  ← PL1, çalışma limiti",
-                "peak_power" => "  ← PL4, KORUMA TAVANI (hedef değil)",
+        for k in &b.constraints {
+            let p = k.window_us.map(|w| format!("{:.1} s", w as f64 / 1e6)).unwrap_or("-".into());
+            let note = match k.name.as_str() {
+                "long_term" => "  ← PL1, operating limit",
+                "peak_power" => "  ← PL4, PROTECTION CEILING (not a target)",
                 _ => "",
             };
-            println!("      {:<12} {:>6.1} W   pencere {p}{not}", k.ad, k.limit_w);
+            println!("      {:<12} {:>6.1} W   window {p}{note}", k.name, k.limit_w);
         }
     }
 
-    println!("\nTCC OFFSET  (sıcaklık tavanını düşürür — sessizlik kolu adayı)");
-    match kol::tcc_offset() {
-        Some(t) => println!("  {} / {}   ({})", t.simdiki, t.azami, t.yol.display()),
-        None => println!("  bulunamadı"),
+    println!("\nTCC OFFSET  (lowers the temperature ceiling — the quietness lever candidate)");
+    match lever::tcc_offset() {
+        Some(t) => println!("  {} / {}   ({})", t.current, t.max, t.path.display()),
+        None => println!("  not found"),
     }
 
     println!("\nUNCORE");
-    match kol::uncore() {
+    match lever::uncore() {
         Some(u) => println!(
-            "  {} MHz   (aralık {}–{} MHz)",
-            u.simdiki_khz.map(|v| v / 1000).unwrap_or(0),
-            u.asgari_khz.map(|v| v / 1000).unwrap_or(0),
-            u.azami_khz.map(|v| v / 1000).unwrap_or(0)
+            "  {} MHz   (range {}–{} MHz)",
+            u.current_khz.map(|v| v / 1000).unwrap_or(0),
+            u.min_khz.map(|v| v / 1000).unwrap_or(0),
+            u.max_khz.map(|v| v / 1000).unwrap_or(0)
         ),
-        None => println!("  bulunamadı"),
+        None => println!("  not found"),
     }
 
-    println!("\nPPT  (asus-nb-wmi platform düğümü — armoury yolu ENODEV)");
-    for (a, v) in kol::ppt_oku() {
+    println!("\nPPT  (the asus-nb-wmi platform node — the armoury path is ENODEV)");
+    for (a, v) in lever::ppt_read() {
         match v {
             Some(v) => println!("  {a:<20} {v}"),
-            None => println!("  {a:<20} yok"),
+            None => println!("  {a:<20} none"),
         }
     }
-    println!("  ⚠ birimler bilinmiyor (5/5/5/5/75 — watt olamaz); yazma birim çözülmeden yapılmaz");
+    println!("  ⚠ the units are unknown (5/5/5/5/75 — cannot be watts); no write until the unit is resolved");
 
-    println!("\nÖLÇÜM ALTYAPISI");
+    println!("\nMEASUREMENT INFRASTRUCTURE");
     println!(
         "  perf PMU        {}",
-        if kol::perf_pmu_hazir() { "hazır — eşik 3,323 W (5 s)" } else { "YOK (perf_event_paranoid > 0)" }
+        if lever::perf_pmu_ready() { "ready — threshold 3.323 W (5 s)" } else { "MISSING (perf_event_paranoid > 0)" }
     );
     println!(
         "  debugfs WMI     {}",
-        if kol::wmi_debugfs_var() { "var" } else { "yok ya da root gerekli" }
+        if lever::wmi_debugfs_present() { "present" } else { "missing or root required" }
     );
-    println!("\n⚠ Yazılabilen tek kol şu an TCC: `sudo gu guc tcc <n>`.");
-    println!("  RAPL yazma gerçek adaptör takılıyken ölçülecek — 60 W'ta 110 W'lık test anlamsız.");
+    println!("\n⚠ The only writable lever right now is TCC: `sudo gu power tcc <n>`.");
+    println!("  RAPL writes will be measured with the real adapter plugged in — a 110 W test at 60 W is meaningless.");
     ExitCode::SUCCESS
 }
 
-// ---------------------------------------------------------------- kural
-fn komut_kural(arg: &[&str]) -> ExitCode {
-    use gu_core::kural::{self, HzHedefi, ProfilHedefi};
+// ---------------------------------------------------------------- rule
+fn cmd_rule(arg: &[&str]) -> ExitCode {
+    use gu_core::rule::{self, HzTarget, ProfileTarget};
 
-    if arg.first() == Some(&"--sifirla") || arg.first() == Some(&"sifirla") {
-        return match kural::sifirla() {
+    if arg.first() == Some(&"--reset") || arg.first() == Some(&"reset") {
+        return match rule::reset() {
             Ok(()) => {
-                println!("✔ kurallar varsayılana döndü");
+                println!("✔ the rules were returned to the defaults");
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -567,15 +639,15 @@ fn komut_kural(arg: &[&str]) -> ExitCode {
         };
     }
 
-    // Atama: <kaynak>.<alan>=<değer>
-    if let Some(atama) = arg.iter().find(|a| a.contains('=')) {
-        let (anahtar, deger) = atama.split_once('=').unwrap();
-        return match kural::kural_yaz(anahtar.trim(), deger.trim()) {
+    // Assignment: <source>.<field>=<value>
+    if let Some(assignment) = arg.iter().find(|a| a.contains('=')) {
+        let (key, value) = assignment.split_once('=').unwrap();
+        return match rule::write_rule(key.trim(), value.trim()) {
             Ok(()) => {
-                println!("✔ {anahtar} = {deger}");
-                println!("  dosya: {}", kural::kural_dosyasi().display());
-                println!("  ajan bir sonraki kaynak değişiminde uygular;");
-                println!("  hemen denemek için: gu ajan --tek");
+                println!("✔ {key} = {value}");
+                println!("  file: {}", rule::rule_file().display());
+                println!("  the agent applies it on the next source change;");
+                println!("  to try it right away: gu agent --once");
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -585,148 +657,149 @@ fn komut_kural(arg: &[&str]) -> ExitCode {
         };
     }
 
-    // Listele
-    let simdiki = GucKaynagi::algila();
-    println!("dosya: {}", kural::kural_dosyasi().display());
+    // List
+    let current = PowerSource::detect();
+    println!("file: {}", rule::rule_file().display());
     println!();
-    println!("{:<10} {:<10} {:<12} {:<12}", "kaynak", "hz", "hz_sessiz", "profil");
+    println!("{:<10} {:<10} {:<12} {:<12}", "source", "hz", "hz_quiet", "profile");
     println!("{:-<10} {:-<10} {:-<12} {:-<12}", "", "", "", "");
-    for ad in kural::KAYNAKLAR {
-        let Some(k) = kural::kaynaktan(ad) else { continue };
-        let r = kural::kural(&k);
-        let vars = kural::varsayilan(&k);
-        let isaret = if k.anahtar() == simdiki.anahtar() { "◀ şu an" } else { "" };
-        let d = |degisti: bool| if degisti { "*" } else { " " };
+    for name in rule::SOURCES {
+        let Some(k) = rule::source_from_key(name) else { continue };
+        let r = rule::rule(&k);
+        let defaults = rule::default_rule(&k);
+        let symbol = if k.key() == current.key() { "◀ now" } else { "" };
+        let d = |changed: bool| if changed { "*" } else { " " };
         println!(
             "{:<10} {:<10} {:<12} {:<12} {}",
-            ad,
-            format!("{}{}", r.hz.insan(), d(r.hz != vars.hz)),
+            name,
+            format!("{}{}", r.hz.human(), d(r.hz != defaults.hz)),
             format!(
                 "{}{}",
-                r.hz_sessiz.map(|h| h.insan()).unwrap_or("yok".into()),
-                d(r.hz_sessiz != vars.hz_sessiz)
+                r.hz_quiet.map(|h| h.human()).unwrap_or("none".into()),
+                d(r.hz_quiet != defaults.hz_quiet)
             ),
             format!(
                 "{}{}",
-                match r.profil {
-                    ProfilHedefi::Hatirla => kural::hatirlanan(&k)
-                        .map(|p| format!("hatırla ({})", p.ad()))
-                        .unwrap_or("hatırla (henüz yok)".into()),
-                    ProfilHedefi::Dokunma => "dokunma".into(),
-                    ProfilHedefi::Sabit(p) => p.ad().into(),
+                match r.profile {
+                    ProfileTarget::Remember => rule::remembered(&k)
+                        .map(|p| format!("remember ({})", p.name()))
+                        .unwrap_or("remember (none yet)".into()),
+                    ProfileTarget::Leave => "leave".into(),
+                    ProfileTarget::Fixed(p) => p.name().into(),
                 },
-                d(r.profil != vars.profil)
+                d(r.profile != defaults.profile)
             ),
-            isaret
+            symbol
         );
     }
     println!();
-    println!("* = varsayılandan değiştirilmiş");
+    println!("* = changed from the default");
     println!();
-    println!("hz / hz_sessiz : azami | dokunma | <mHz>   (60000 = 60 Hz) | yok");
-    println!("profil         : hatirla | dokunma | quiet | balanced | performance");
-    println!("hz_sessiz yalnız etkin profil Sessiz iken geçerlidir.");
+    println!("hz / hz_quiet : max | leave | <mHz>   (60000 = 60 Hz) | none");
+    println!("profile       : remember | leave | quiet | balanced | performance");
+    println!("hz_quiet only applies while the active profile is Quiet.");
     println!();
-    println!("örnek: gu kural pil.hz_sessiz=60000");
-    println!("       gu kural ac_zayif.profil=dokunma");
-    let _ = HzHedefi::Azami;
+    println!("example: gu rule battery.hz_quiet=60000");
+    println!("         gu rule ac_weak.profile=leave");
+    let _ = HzTarget::Max;
     ExitCode::SUCCESS
 }
 
-// ---------------------------------------------------------------- ekran
-fn komut_ekran(istek: Option<&str>, sessiz: bool) -> ExitCode {
-    let Some(e) = ekran::arka_uc_sec() else {
-        eprintln!("ekran arka ucu bulunamadı (Mutter ya da kscreen-doctor gerekiyor)");
+// ---------------------------------------------------------------- display
+fn cmd_display(request: Option<&str>, quiet: bool) -> ExitCode {
+    let Some(b) = display::select_backend() else {
+        eprintln!("no display backend was found (Mutter or kscreen-doctor is required)");
         return ExitCode::FAILURE;
     };
-    let d = match e.durum() {
+    let d = match b.status() {
         Ok(d) => d,
-        Err(h) => {
-            eprintln!("ekran durumu okunamadı: {h}");
+        Err(e) => {
+            eprintln!("could not read the display state: {e}");
             return ExitCode::FAILURE;
         }
     };
 
-    match istek {
-        None | Some("durum") => {
+    match request {
+        None | Some("status") => {
             println!(
-                "arka uç        {} ({}, {})",
-                e.ad(),
-                if e.dogrulanmis() { "doğrulanmış" } else { "KÖR" },
-                match e.kalicilik_destegi() {
-                    ekran::KaliciligiDestegi::YalnizGecici => "yalnız geçici",
-                    ekran::KaliciligiDestegi::YalnizKalici => "yalnız kalıcı",
+                "backend        {} ({}, {})",
+                b.name(),
+                if b.verified() { "verified" } else { "BLIND" },
+                match b.persistence_support() {
+                    display::PersistenceSupport::TemporaryOnly => "temporary only",
+                    display::PersistenceSupport::PersistentOnly => "persistent only",
                 }
             );
-            println!("monitör        {} ({})", d.ad, d.konnektor);
-            match d.simdiki() {
-                Some(k) => println!(
-                    "şimdiki        {}×{} @ {:.3} Hz{}",
-                    k.genislik,
-                    k.yukseklik,
-                    k.hz(),
-                    if k.vrr { "  +vrr" } else { "" }
+            println!("monitor        {} ({})", d.name, d.connector);
+            match d.current() {
+                Some(m) => println!(
+                    "current        {}×{} @ {:.3} Hz{}",
+                    m.width,
+                    m.height,
+                    m.hz(),
+                    if m.vrr { "  +vrr" } else { "" }
                 ),
-                None => println!("şimdiki        okunamadı"),
+                None => println!("current        could not be read"),
             }
-            if let (Some(s), Some(azami)) = (d.simdiki(), d.azami_mhz()) {
-                let uygun: Vec<String> = d
-                    .kipler
+            if let (Some(s), Some(max)) = (d.current(), d.max_mhz()) {
+                let available: Vec<String> = d
+                    .modes
                     .iter()
-                    .filter(|k| {
-                        k.genislik == s.genislik && k.yukseklik == s.yukseklik && k.vrr == s.vrr
+                    .filter(|m| {
+                        m.width == s.width && m.height == s.height && m.vrr == s.vrr
                     })
-                    .map(|k| format!("{:.3}", k.hz()))
+                    .map(|m| format!("{:.3}", m.hz()))
                     .collect();
-                println!("aynı çözünürlük {} kip: {}", uygun.len(), uygun.join(", "));
-                println!("azami          {:.3} Hz", azami as f64 / 1000.0);
+                println!("same resolution {} modes: {}", available.len(), available.join(", "));
+                println!("max            {:.3} Hz", max as f64 / 1000.0);
             }
             ExitCode::SUCCESS
         }
-        Some(hedef) => {
-            let mhz = match hedef {
-                "max" | "azami" => match d.azami_mhz() {
+        Some(target) => {
+            let mhz = match target {
+                "max" => match d.max_mhz() {
                     Some(m) => m,
                     None => {
-                        eprintln!("azami hız belirlenemedi");
+                        eprintln!("the maximum rate could not be determined");
                         return ExitCode::FAILURE;
                     }
                 },
                 s => match s.parse::<f64>() {
                     Ok(v) if v > 0.0 => (v * 1000.0).round() as u32,
                     _ => {
-                        eprintln!("kullanım: gu ekran [durum|max|<Hz>]");
+                        eprintln!("usage: gu display [status|max|<Hz>]");
                         return ExitCode::from(2);
                     }
                 },
             };
-            let Some(k) = d.en_yakin(mhz).cloned() else {
-                eprintln!("uygun kip bulunamadı");
+            let Some(m) = d.nearest(mhz).cloned() else {
+                eprintln!("no suitable mode was found");
                 return ExitCode::FAILURE;
             };
-            if k.simdiki {
-                println!("✔ zaten {:.3} Hz", k.hz());
+            if m.current {
+                println!("✔ already {:.3} Hz", m.hz());
                 return ExitCode::SUCCESS;
             }
-            if let Err(h) = e.kip_uygula(&k.kimlik) {
-                eprintln!("✘ {h}");
+            if let Err(e) = b.apply_mode(&m.id) {
+                eprintln!("✘ {e}");
                 return ExitCode::FAILURE;
             }
-            // ETKİ teyidi: geri oku. Dönüş değeri kanıt sayılmaz — KDE'de
-            // çıkış kodu yalancı, GNOME'da çağrı sessizce yutulabiliyor.
+            // EFFECT confirmation: read back. The return value does not count as
+            // proof — on KDE the exit code lies, on GNOME the call can be
+            // swallowed silently.
             std::thread::sleep(std::time::Duration::from_millis(300));
-            let teyit = e.durum().ok().and_then(|d| d.simdiki().cloned());
-            match teyit {
-                Some(t) if t.mhz == k.mhz => {
-                    println!("{}{:.3} Hz", if sessiz { "" } else { "✔ " }, t.hz());
+            let readback = b.status().ok().and_then(|d| d.current().cloned());
+            match readback {
+                Some(c) if c.mhz == m.mhz => {
+                    println!("{}{:.3} Hz", if quiet { "" } else { "✔ " }, c.hz());
                     ExitCode::SUCCESS
                 }
-                Some(t) => {
-                    println!("✘ yazıldı ama ETKİ YOK — hâlâ {:.3} Hz", t.hz());
+                Some(c) => {
+                    println!("✘ written but NO EFFECT — still {:.3} Hz", c.hz());
                     ExitCode::FAILURE
                 }
                 None => {
-                    println!("? uygulandı, geri okunamadı");
+                    println!("? applied, could not be read back");
                     ExitCode::FAILURE
                 }
             }
@@ -734,163 +807,163 @@ fn komut_ekran(istek: Option<&str>, sessiz: bool) -> ExitCode {
     }
 }
 
-// ---------------------------------------------------------------- kısayol
-fn komut_kisayol(alt: Option<&str>) -> ExitCode {
-    let Some(au) = kisayol::arka_uc_sec() else {
+// ---------------------------------------------------------------- shortcut
+fn cmd_shortcut(sub: Option<&str>) -> ExitCode {
+    let Some(b) = shortcut::select_backend() else {
         eprintln!(
-            "kısayol arka ucu bulunamadı.\n\
-             GNOME'da gsettings, KDE'de XDG portalı (Plasma 6.5+) gerekiyor."
+            "no shortcut backend was found.\n\
+             GNOME needs gsettings, KDE needs the XDG portal (Plasma 6.5+)."
         );
         return ExitCode::FAILURE;
     };
 
-    let kendim = std::env::current_exe()
+    let self_path = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "gu".into());
 
-    let isler = [
-        (Tus::Rog, format!("{kendim} profil dongu -q -b")),
-        (Tus::FnF4, format!("{kendim} aura dongu -q -b")),
+    let bindings = [
+        (Key::Rog, format!("{self_path} profile cycle -q -b")),
+        (Key::FnF4, format!("{self_path} aura cycle -q -b")),
     ];
 
-    match alt {
-        None | Some("durum") => {
+    match sub {
+        None | Some("status") => {
             println!(
-                "arka uç       {} ({})",
-                au.ad(),
-                if au.dogrulanmis() { "doğrulanmış" } else { "KÖR — canlı test edilmedi" }
+                "backend       {} ({})",
+                b.name(),
+                if b.verified() { "verified" } else { "BLIND — not tested live" }
             );
-            for (t, _) in &isler {
-                let d = match au.durum(*t) {
-                    Baglama::Bizim(k) => format!("bizim → {k}"),
-                    Baglama::Baskasinin { ad, komut } => format!("BAŞKASININ: {ad} → {komut}"),
-                    Baglama::Yok => "bağlı değil".into(),
+            for (t, _) in &bindings {
+                let d = match b.status(*t) {
+                    Binding::Ours(c) => format!("ours → {c}"),
+                    Binding::Foreign { name, command } => format!("FOREIGN: {name} → {command}"),
+                    Binding::Unbound => "not bound".into(),
                 };
-                println!("{:<8} {:<14} {d}", t.kimlik(), t.keysym());
+                println!("{:<8} {:<14} {d}", t.id(), t.keysym());
             }
             ExitCode::SUCCESS
         }
-        Some("kur") => {
-            let mut hata = false;
-            for (t, komut) in &isler {
-                match au.kur(*t, komut) {
-                    Ok(()) => println!("✔ {} → {komut}", t.keysym()),
+        Some("install") => {
+            let mut error = false;
+            for (t, command) in &bindings {
+                match b.install(*t, command) {
+                    Ok(()) => println!("✔ {} → {command}", t.keysym()),
                     Err(e) => {
                         eprintln!("✘ {}: {e}", t.keysym());
-                        hata = true;
+                        error = true;
                     }
                 }
             }
-            if !hata {
-                println!("\nROG tuşuna basıp deneyin. Kaldırmak: gu kisayol kaldir");
+            if !error {
+                println!("\nPress the ROG key and try it. To remove: gu shortcut uninstall");
             }
-            if hata { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+            if error { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
-        Some("kaldir") => {
-            for (t, _) in &isler {
-                match au.kaldir(*t) {
-                    Ok(()) => println!("✔ {} kaldırıldı", t.keysym()),
+        Some("uninstall") => {
+            for (t, _) in &bindings {
+                match b.remove(*t) {
+                    Ok(()) => println!("✔ {} removed", t.keysym()),
                     Err(e) => eprintln!("✘ {}: {e}", t.keysym()),
                 }
             }
             ExitCode::SUCCESS
         }
-        Some(b) => {
-            eprintln!("bilinmeyen alt komut: {b} (kur|kaldir|durum)");
+        Some(x) => {
+            eprintln!("unknown subcommand: {x} (install|uninstall|status)");
             ExitCode::from(2)
         }
     }
 }
 
-// ---------------------------------------------------------------- durum
-fn durum() {
-    let t = Telemetri::topla();
-    let kaynak = GucKaynagi::algila();
+// ---------------------------------------------------------------- status
+fn status() {
+    let t = Telemetry::collect();
+    let source = PowerSource::detect();
 
-    println!("GÜÇ");
-    println!("  kaynak         {kaynak}");
-    if let (Some(y), Some(w)) = (t.pil_yuzde, t.pil_watt) {
-        let yon = if kaynak.ac_mi() { "şarj/besleme" } else { "deşarj" };
-        print!("  pil            %{y}  {w:.1} W {yon}");
-        if let Some(s) = t.pil_saglik {
-            print!("  · sağlık %{s:.0}");
+    println!("POWER");
+    println!("  source         {source}");
+    if let (Some(y), Some(w)) = (t.battery_percent, t.battery_watt) {
+        let direction = if source.is_ac() { "charging/supply" } else { "discharge" };
+        print!("  battery        {y}%  {w:.1} W {direction}");
+        if let Some(s) = t.battery_health {
+            print!("  · health {s:.0}%");
         }
-        if let Some(l) = t.sarj_siniri {
-            print!("  · sınır %{l}");
+        if let Some(l) = t.charge_limit {
+            print!("  · limit {l}%");
         }
         println!();
     }
 
-    println!("\nPROFİL");
-    let etkin = profil::etkin();
-    print!("  etkin          ");
-    match etkin {
-        Some(p) => println!("{}  (ttp={})", p.turkce(), p.beklenen_ttp()),
-        None => println!("okunamadı"),
+    println!("\nPROFILE");
+    let active = profile::active();
+    print!("  active         ");
+    match active {
+        Some(p) => println!("{}  (ttp={})", p.label(), p.expected_ttp()),
+        None => println!("could not be read"),
     }
-    if let Some(s) = profil::oku_sysfs() {
-        let uyum = if Some(s) == etkin { "" } else { "  ⚠ SAPMA" };
-        println!("  asus-wmi       {s}{uyum}");
+    if let Some(s) = profile::read_sysfs() {
+        let agrees = if Some(s) == active { "" } else { "  ⚠ DRIFT" };
+        println!("  asus-wmi       {s}{agrees}");
     }
     println!("  epp            {}", sensor::epp().unwrap_or("-".into()));
-    match gu_core::ppd::Ppd::baglan().and_then(|p| p.aktif()) {
+    match gu_core::ppd::Ppd::connect().and_then(|p| p.active()) {
         Ok(a) => {
-            let beklenen = etkin.map(|p| p.ppd_adi()).unwrap_or("");
-            let uyum = if a == beklenen { "" } else { "  ⚠ SAPMA" };
-            println!("  ppd            {a}{uyum}");
+            let expected = active.map(|p| p.ppd_name()).unwrap_or("");
+            let agrees = if a == expected { "" } else { "  ⚠ DRIFT" };
+            println!("  ppd            {a}{agrees}");
         }
-        Err(_) => println!("  ppd            erişilemedi"),
+        Err(_) => println!("  ppd            could not be reached"),
     }
 
-    println!("\nTERMAL");
+    println!("\nTHERMAL");
     if let Some(c) = t.pkg_temp {
-        println!("  paket          {c:.0} °C");
+        println!("  package        {c:.0} °C");
     }
     match (t.cpu_fan, t.gpu_fan) {
-        (Some(c), Some(g)) => println!("  fanlar         cpu {c} rpm · gpu {g} rpm"),
-        (Some(c), None) => println!("  fanlar         cpu {c} rpm"),
+        (Some(c), Some(g)) => println!("  fans           cpu {c} rpm · gpu {g} rpm"),
+        (Some(c), None) => println!("  fans           cpu {c} rpm"),
         _ => {}
     }
     println!(
-        "  özel eğri      {}",
-        match sensor::ozel_egri_acik() {
-            Some(true) => "açık (pwm1_enable=1)",
-            Some(false) => "kapalı — firmware eğrisi",
-            None => "okunamadı",
+        "  custom curve   {}",
+        match sensor::custom_curve_on() {
+            Some(true) => "on (pwm1_enable=1)",
+            Some(false) => "off — firmware curve",
+            None => "could not be read",
         }
     );
 
     println!("\nAURA");
-    match Aura::baglan() {
+    match Aura::connect() {
         Ok(a) => {
-            let m = a.mod_no().unwrap_or(0);
-            let d = a.desteklenen().unwrap_or_default();
-            println!("  mod            {} ({m})", aura::mod_adi(m));
-            println!("  desteklenen    {} efekt", d.len());
+            let m = a.mode_num().unwrap_or(0);
+            let d = a.supported().unwrap_or_default();
+            println!("  mode           {} ({m})", aura::mode_name(m));
+            println!("  supported      {} effects", d.len());
         }
-        Err(_) => println!("  asusd Aura nesnesi bulunamadı"),
+        Err(_) => println!("  the asusd Aura object was not found"),
     }
 
-    println!("\nKISAYOL");
-    match kisayol::arka_uc_sec() {
-        Some(au) => {
-            println!("  arka uç        {}", au.ad());
-            for tus in [Tus::Rog, Tus::FnF4] {
-                let d = match au.durum(tus) {
-                    Baglama::Bizim(_) => "bizim",
-                    Baglama::Baskasinin { .. } => "başkasının",
-                    Baglama::Yok => "bağlı değil",
+    println!("\nSHORTCUT");
+    match shortcut::select_backend() {
+        Some(b) => {
+            println!("  backend        {}", b.name());
+            for key in [Key::Rog, Key::FnF4] {
+                let d = match b.status(key) {
+                    Binding::Ours(_) => "ours",
+                    Binding::Foreign { .. } => "foreign",
+                    Binding::Unbound => "not bound",
                 };
-                println!("  {:<14} {d}", tus.keysym());
+                println!("  {:<14} {d}", key.keysym());
             }
         }
-        None => println!("  arka uç bulunamadı"),
+        None => println!("  no backend was found"),
     }
 
     println!("\nGPU");
     println!(
         "  dGPU           {}",
-        t.dgpu_durum.as_deref().unwrap_or("bulunamadı")
+        t.dgpu_status.as_deref().unwrap_or("not found")
     );
-    println!("  sıcaklık       yok (hwmon'da nvidia sensörü yok; NVML kartı uyandırır)");
+    println!("  temp           none (no nvidia sensor in hwmon; NVML wakes the card)");
 }

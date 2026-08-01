@@ -1,6 +1,6 @@
 [package]
 name = "gud"
-description = "GU606AX sistem daemon'u — fan egrisi nobeti"
+description = "GU606AX system daemon — fan curve watch"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

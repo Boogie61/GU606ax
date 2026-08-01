@@ -327,6 +327,7 @@ dependencies = [
 name = "gu-core"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "zbus",
 ]
 

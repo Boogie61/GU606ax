@@ -1,32 +1,33 @@
-//! `gu-core` — GU606AX donanım katmanı.
+//! `gu-core` — the GU606AX hardware layer.
 //!
-//! Strateji: `00-STRATEJI.md`. Bu crate'in tamamı §8'deki dört değişmez kurala
-//! tabidir:
+//! Strategy: `00-STRATEGY.md`. This entire crate is subject to the four
+//! invariants in §8:
 //!
-//! 1. Düğüm her erişimde `name` ile çözülür, indeks önbelleğe alınmaz.
-//! 2. ppd/asusd önce, biz sonra yazarız.
-//! 3. EPP profilden bağımsız uygulanır.
-//! 4. Değeri değil **etkiyi** doğrularız.
+//! 1. A node is resolved by `name` on every access; the index is never cached.
+//! 2. ppd/asusd write first, we write second.
+//! 3. EPP is applied independently of the profile.
+//! 4. We verify the **effect**, not the value.
 
 pub mod aura;
-pub mod ekran;
+pub mod display;
 pub mod fan;
-pub mod geribildirim;
-pub mod guc;
-pub mod kisayol;
-pub mod kol;
-pub mod kural;
-pub mod niyet;
+pub mod feedback;
+pub mod gpu;
+pub mod intent;
+pub mod lever;
+pub mod outcome;
+pub mod power_source;
 pub mod ppd;
-pub mod profil;
+pub mod profile;
+pub mod rule;
 pub mod sensor;
-pub mod sonuc;
+pub mod shortcut;
 pub mod sysfs;
 
 pub use aura::Aura;
-pub use geribildirim::{Bildirim, Ikon};
-pub use guc::GucKaynagi;
-pub use kisayol::Tus;
-pub use profil::Profil;
-pub use sensor::Telemetri;
-pub use sonuc::{Etki, OlcumEngeli, Sonuc};
+pub use feedback::{Icon, Notification};
+pub use outcome::{Effect, MeasurementBlocker, Outcome};
+pub use power_source::PowerSource;
+pub use profile::Profile;
+pub use sensor::Telemetry;
+pub use shortcut::Key;

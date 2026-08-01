@@ -1,203 +1,229 @@
-//! `gu json` — GUI'nin tek veri kaynağı.
+//! `gu json` — the GUI's single data source.
 //!
-//! GUI metin çıktısı ayrıştırmaz. Faz 4'te `gud` gelince bu fonksiyonun içi
-//! D-Bus'a döner; GUI'de tek satır değişmez.
+//! The GUI does not parse text output. When `gud` arrives in Phase 4 the body of
+//! this function turns into D-Bus; not a single line changes in the GUI.
 //!
-//! **Kural:** buradaki her sayı **geri okunmuş** olmalı, niyet değil.
+//! **Rule:** every number here must be **read back**, not intent.
 
-use gu_core::kural::{self, HzHedefi, ProfilHedefi};
-use gu_core::fan::{self, EgriKumesi, Fan};
-use gu_core::{Aura, GucKaynagi, aura, ekran, kisayol, profil, sensor};
+use gu_core::fan::{self, CurveSet, Fan};
+use gu_core::rule::{self, HzTarget, ProfileTarget};
+use gu_core::{Aura, PowerSource, aura, display, profile, sensor, shortcut};
 use serde_json::{Value, json};
 
-pub fn dokum() -> Value {
-    let t = sensor::Telemetri::topla();
-    let kaynak = GucKaynagi::algila();
-    let etkin = profil::etkin();
+pub fn dump() -> Value {
+    let t = sensor::Telemetry::collect();
+    let source = PowerSource::detect();
+    let active = profile::active();
 
     json!({
-        "guc": {
-            "kaynak": kaynak.anahtar(),
-            "kaynak_insan": kaynak.to_string(),
-            "ac": kaynak.ac_mi(),
-            "watt": match &kaynak {
-                GucKaynagi::AcGuclu { watt } => *watt,
-                GucKaynagi::AcZayif { watt } => Some(*watt),
-                GucKaynagi::Pil => None,
+        "power": {
+            "source": source.key(),
+            "source_label": source.to_string(),
+            "ac": source.is_ac(),
+            "watt": match &source {
+                PowerSource::AcStrong { watt } => *watt,
+                PowerSource::AcWeak { watt } => Some(*watt),
+                PowerSource::Battery => None,
             },
-            "turbo_serbest": kaynak.turbo_serbest(),
-            "pil": {
-                "yuzde": t.pil_yuzde,
-                "watt": t.pil_watt,
-                "saglik": t.pil_saglik,
-                "sarj_siniri": t.sarj_siniri,
+            "turbo_allowed": source.turbo_allowed(),
+            "battery": {
+                "percent": t.battery_percent,
+                "watt": t.battery_watt,
+                "health": t.battery_health,
+                "charge_limit": t.charge_limit,
             },
         },
-        "profil": {
-            "etkin": etkin.map(|p| p.ad()),
-            "etkin_insan": etkin.map(|p| p.turkce()),
-            "ttp": profil::ttp(),
-            "sysfs": profil::oku_sysfs().map(|p| p.ad()),
+        "profile": {
+            "active": active.map(|p| p.name()),
+            "active_label": active.map(|p| p.label()),
+            "ttp": profile::ttp(),
+            "sysfs": profile::read_sysfs().map(|p| p.name()),
             "epp": sensor::epp(),
-            "ppd": gu_core::ppd::Ppd::baglan().and_then(|p| p.aktif()).ok(),
-            "secenekler": ["quiet", "balanced", "performance"],
+            "ppd": gu_core::ppd::Ppd::connect().and_then(|p| p.active()).ok(),
+            "choices": ["quiet", "balanced", "performance"],
         },
-        "termal": {
+        "thermal": {
             "pkg_temp": t.pkg_temp,
             "cpu_fan": t.cpu_fan,
             "gpu_fan": t.gpu_fan,
-            "ozel_egri": sensor::ozel_egri_acik(),
+            "custom_curve": sensor::custom_curve_on(),
         },
-        "gpu": {
-            "dgpu_durum": t.dgpu_durum,
-            // hwmon'da nvidia sensörü yok; NVML kartı uyandırır → hiç okunmaz.
-            "sicaklik": Value::Null,
-        },
-        "aura": aura_dokum(),
-        "ekran": ekran_dokum(),
-        "kisayol": kisayol_dokum(),
-        "kurallar": kural_dokum(),
-        "fan": fan_dokum(),
+        "gpu": gpu_dump(&t),
+        "aura": aura_dump(),
+        "display": display_dump(),
+        "shortcut": shortcut_dump(),
+        "rules": rule_dump(),
+        "fan": fan_dump(),
     })
 }
 
-fn aura_dokum() -> Value {
-    match Aura::baglan() {
+fn gpu_dump(t: &sensor::Telemetry) -> Value {
+    use gu_core::gpu::Gpu;
+    let base = json!({
+        "dgpu_status": t.dgpu_status,
+        // There is no nvidia sensor in hwmon; NVML wakes the card → never read.
+        "temp": Value::Null,
+    });
+    let Ok(g) = Gpu::connect() else {
+        let mut v = base;
+        v["supergfxd"] = Value::Bool(false);
+        return v;
+    };
+    let now = g.mode().ok();
+    let mut v = base;
+    v["supergfxd"] = Value::Bool(true);
+    v["mode"] = json!(now.map(|m| m.name()));
+    v["mode_label"] = json!(now.map(|m| m.label()));
+    v["description"] = json!(now.map(|m| m.description()));
+    v["supported"] = json!(
+        g.supported().unwrap_or_default().iter()
+            .map(|m| json!({"name": m.name(), "label": m.label(),
+                            "description": m.description(), "risky": m.is_risky()}))
+            .collect::<Vec<_>>()
+    );
+    v["pending"] = json!(g.pending_mode().ok().flatten().map(|m| m.label()));
+    v["pending_action"] = json!(g.pending_action().ok().map(|e| e.label()));
+    v["version"] = json!(g.version().ok());
+    v
+}
+
+fn aura_dump() -> Value {
+    match Aura::connect() {
         Ok(a) => {
-            let e = a.efekt().ok();
-            let m = a.mod_no().ok();
+            let e = a.effect().ok();
+            let m = a.mode_num().ok();
             json!({
-                "var": true,
-                "mod": m,
-                "mod_adi": m.map(aura::mod_adi),
-                "parlaklik": a.parlaklik().ok(),
-                "parlaklik_secenekler": a.desteklenen_parlaklik().unwrap_or_default(),
-                "renk1": e.as_ref().map(|e| aura::hex_yaz(e.renk1)),
-                "renk2": e.as_ref().map(|e| aura::hex_yaz(e.renk2)),
-                "hiz": e.as_ref().map(|e| e.hiz.clone()),
-                "yon": e.as_ref().map(|e| e.yon.clone()),
-                "iki_renkli": m.map(aura::iki_renkli),
-                "hizli": m.map(aura::hizli),
-                "hizlar": aura::HIZLAR,
-                "yonler": aura::YONLER,
-                "modlar": a.desteklenen().unwrap_or_default().iter()
-                    .map(|&n| json!({"no": n, "ad": aura::mod_adi(n)}))
+                "present": true,
+                "mode": m,
+                "mode_name": m.map(aura::mode_name),
+                "brightness": a.brightness().ok(),
+                "brightness_choices": a.supported_brightness().unwrap_or_default(),
+                "color1": e.as_ref().map(|e| aura::format_hex(e.color1)),
+                "color2": e.as_ref().map(|e| aura::format_hex(e.color2)),
+                "speed": e.as_ref().map(|e| e.speed.clone()),
+                "direction": e.as_ref().map(|e| e.direction.clone()),
+                "two_color": m.map(aura::is_two_color),
+                "uses_speed": m.map(aura::uses_speed),
+                "speeds": aura::SPEEDS,
+                "directions": aura::DIRECTIONS,
+                "modes": a.supported().unwrap_or_default().iter()
+                    .map(|&n| json!({"num": n, "name": aura::mode_name(n)}))
                     .collect::<Vec<_>>(),
             })
         }
-        Err(_) => json!({ "var": false }),
+        Err(_) => json!({ "present": false }),
     }
 }
 
-fn ekran_dokum() -> Value {
-    let Some(e) = ekran::arka_uc_sec() else {
-        return json!({ "var": false });
+fn display_dump() -> Value {
+    let Some(b) = display::select_backend() else {
+        return json!({ "present": false });
     };
-    let Ok(d) = e.durum() else {
-        return json!({ "var": false, "arka_uc": e.ad() });
+    let Ok(d) = b.status() else {
+        return json!({ "present": false, "backend": b.name() });
     };
-    let s = d.simdiki();
-    // Yalnız şu anki çözünürlük ve VRR varyantı — GUI'ye 356 kip göndermenin
-    // anlamı yok, kullanıcı çözünürlük değiştirmiyor.
-    let kipler: Vec<Value> = match s {
+    let s = d.current();
+    // Only the current resolution and VRR variant — there is no point in sending
+    // 356 modes to the GUI, the user does not change the resolution.
+    let modes: Vec<Value> = match s {
         Some(s) => d
-            .kipler
+            .modes
             .iter()
-            .filter(|k| k.genislik == s.genislik && k.yukseklik == s.yukseklik && k.vrr == s.vrr)
-            .map(|k| json!({"mhz": k.mhz, "hz": k.hz(), "simdiki": k.simdiki}))
+            .filter(|m| m.width == s.width && m.height == s.height && m.vrr == s.vrr)
+            .map(|m| json!({"mhz": m.mhz, "hz": m.hz(), "current": m.current}))
             .collect(),
         None => vec![],
     };
     json!({
-        "var": true,
-        "arka_uc": e.ad(),
-        "dogrulanmis": e.dogrulanmis(),
-        "monitor": d.ad,
-        "konnektor": d.konnektor,
-        "simdiki_mhz": s.map(|k| k.mhz),
-        "vrr": s.map(|k| k.vrr),
-        "azami_mhz": d.azami_mhz(),
-        "kipler": kipler,
+        "present": true,
+        "backend": b.name(),
+        "verified": b.verified(),
+        "monitor": d.name,
+        "connector": d.connector,
+        "current_mhz": s.map(|m| m.mhz),
+        "vrr": s.map(|m| m.vrr),
+        "max_mhz": d.max_mhz(),
+        "modes": modes,
     })
 }
 
-fn kisayol_dokum() -> Value {
-    let Some(au) = kisayol::arka_uc_sec() else {
-        return json!({ "var": false });
+fn shortcut_dump() -> Value {
+    let Some(b) = shortcut::select_backend() else {
+        return json!({ "present": false });
     };
-    let d = |t: kisayol::Tus| match au.durum(t) {
-        kisayol::Baglama::Bizim(k) => json!({"durum": "bizim", "komut": k}),
-        kisayol::Baglama::Baskasinin { ad, komut } => {
-            json!({"durum": "baskasinin", "ad": ad, "komut": komut})
+    let d = |t: shortcut::Key| match b.status(t) {
+        shortcut::Binding::Ours(c) => json!({"status": "ours", "command": c}),
+        shortcut::Binding::Foreign { name, command } => {
+            json!({"status": "foreign", "name": name, "command": command})
         }
-        kisayol::Baglama::Yok => json!({"durum": "yok"}),
+        shortcut::Binding::Unbound => json!({"status": "unbound"}),
     };
     json!({
-        "var": true,
-        "arka_uc": au.ad(),
-        "dogrulanmis": au.dogrulanmis(),
-        "rog": d(kisayol::Tus::Rog),
-        "fnf4": d(kisayol::Tus::FnF4),
+        "present": true,
+        "backend": b.name(),
+        "verified": b.verified(),
+        "rog": d(shortcut::Key::Rog),
+        "fnf4": d(shortcut::Key::FnF4),
     })
 }
 
-fn fan_dokum() -> Value {
-    let mut kumeler = serde_json::Map::new();
-    for k in EgriKumesi::HEPSI {
-        let mut fanlar = serde_json::Map::new();
+fn fan_dump() -> Value {
+    let mut sets = serde_json::Map::new();
+    for k in CurveSet::ALL {
+        let mut fans = serde_json::Map::new();
         for f in [Fan::Cpu, Fan::Gpu] {
-            let e = fan::egri(k, f);
-            fanlar.insert(
-                f.ad().to_string(),
-                json!({ "temp": e.sicaklik, "yuzde": e.yuzde }),
+            let e = fan::curve(k, f);
+            fans.insert(
+                f.name().to_string(),
+                json!({ "temp": e.temp, "percent": e.percent }),
             );
         }
-        kumeler.insert(
-            k.ad().to_string(),
-            json!({ "ad": k.turkce(), "fanlar": Value::Object(fanlar) }),
+        sets.insert(
+            k.name().to_string(),
+            json!({ "name": k.label(), "fans": Value::Object(fans) }),
         );
     }
     json!({
-        "manuel": fan::manuel_mi(),
-        "etkin_kume": fan::etkin_kume(profil::etkin()).ad(),
-        "cpu_acik": fan::etkin_mi(Fan::Cpu),
-        "gpu_acik": fan::etkin_mi(Fan::Gpu),
-        "gud_acik": std::path::Path::new("/etc/gu/fan-egrisi").exists(),
-        "nokta": fan::NOKTA,
-        "guvenlik_esigi_c": fan::GUVENLIK_ESIGI_C,
-        "kumeler": Value::Object(kumeler),
+        "manual": fan::is_manual(),
+        "active_set": fan::active_set(profile::active()).name(),
+        "cpu_enabled": fan::is_enabled(Fan::Cpu),
+        "gpu_enabled": fan::is_enabled(Fan::Gpu),
+        "gud_enabled": std::path::Path::new("/etc/gu/fan-curve").exists(),
+        "points": fan::POINTS,
+        "safety_threshold_c": fan::SAFETY_THRESHOLD_C,
+        "sets": Value::Object(sets),
     })
 }
 
-fn kural_dokum() -> Value {
+fn rule_dump() -> Value {
     let mut m = serde_json::Map::new();
-    for ad in kural::KAYNAKLAR {
-        let Some(k) = kural::kaynaktan(ad) else { continue };
-        let r = kural::kural(&k);
-        let v = kural::varsayilan(&k);
+    for name in rule::SOURCES {
+        let Some(k) = rule::source_from_key(name) else { continue };
+        let r = rule::rule(&k);
+        let v = rule::default_rule(&k);
         m.insert(
-            ad.to_string(),
+            name.to_string(),
             json!({
-                "hz": r.hz.yaz(),
-                "hz_insan": r.hz.insan(),
-                "hz_varsayilan": r.hz == v.hz,
-                "hz_sessiz": r.hz_sessiz.map(|h| h.yaz()),
-                "hz_sessiz_insan": r.hz_sessiz.map(|h| h.insan()),
-                "hz_sessiz_varsayilan": r.hz_sessiz == v.hz_sessiz,
-                "profil": r.profil.yaz(),
-                "profil_varsayilan": r.profil == v.profil,
-                "hatirlanan": kural::hatirlanan(&k).map(|p| p.ad()),
+                "hz": r.hz.write(),
+                "hz_label": r.hz.human(),
+                "hz_is_default": r.hz == v.hz,
+                "hz_quiet": r.hz_quiet.map(|h| h.write()),
+                "hz_quiet_label": r.hz_quiet.map(|h| h.human()),
+                "hz_quiet_is_default": r.hz_quiet == v.hz_quiet,
+                "profile": r.profile.write(),
+                "profile_is_default": r.profile == v.profile,
+                "remembered": rule::remembered(&k).map(|p| p.name()),
             }),
         );
     }
     json!({
-        "dosya": kural::kural_dosyasi().display().to_string(),
-        "kaynaklar": Value::Object(m),
-        "alanlar": {
-            "hz": ["azami", "dokunma", "<mHz>"],
-            "profil": ["hatirla", "dokunma", "quiet", "balanced", "performance"],
+        "file": rule::rule_file().display().to_string(),
+        "sources": Value::Object(m),
+        "fields": {
+            "hz": ["max", "leave", "<mHz>"],
+            "profile": ["remember", "leave", "quiet", "balanced", "performance"],
         },
-        // Tip kontrolü derleme zamanında kalsın diye.
-        "_tipler": [HzHedefi::Azami.yaz(), ProfilHedefi::Hatirla.yaz()],
+        // So the type check stays at compile time.
+        "_types": [HzTarget::Max.write(), ProfileTarget::Remember.write()],
     })
 }

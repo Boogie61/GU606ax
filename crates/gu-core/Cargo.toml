@@ -1,9 +1,10 @@
 [package]
 name = "gu-core"
-description = "GU606AX donanim katmani: dugum cozme, yaz-dogrula, guc kaynagi, telemetri"
+description = "GU606AX hardware layer: node resolution, write-verify, power source, telemetry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 zbus.workspace = true
+serde = "1"

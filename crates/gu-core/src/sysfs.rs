@@ -1,131 +1,133 @@
-//! sysfs erişimi — **indeks asla önbelleğe alınmaz.**
+//! sysfs access — **an index is never cached.**
 //!
-//! `platform-profile-N`, `hwmonN`, `hidrawN`, `cooling_deviceN`, `constraint_N`
-//! numaralarının hepsi aynı oturum içinde yer değiştiriyor (2026-07-30'da tek
-//! oturumda iki kez ölçüldü). Bu modüldeki her arama, her çağrıda baştan yapılır.
+//! The `platform-profile-N`, `hwmonN`, `hidrawN`, `cooling_deviceN` and
+//! `constraint_N` numbers all move around within a single session (measured
+//! twice in one session on 2026-07-30). Every lookup in this module is redone
+//! from scratch on every call.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Dosyayı oku, sondaki boşlukları at.
-pub fn oku(yol: impl AsRef<Path>) -> io::Result<String> {
-    Ok(fs::read_to_string(yol)?.trim_end().to_string())
+/// Read a file, dropping trailing whitespace.
+pub fn read(path: impl AsRef<Path>) -> io::Result<String> {
+    Ok(fs::read_to_string(path)?.trim_end().to_string())
 }
 
-/// Sayı olarak oku. Dosya yoksa ya da sayı değilse `None`.
-pub fn oku_i64(yol: impl AsRef<Path>) -> Option<i64> {
-    oku(yol).ok()?.split_whitespace().next()?.parse().ok()
+/// Read as a number. `None` if the file is missing or is not a number.
+pub fn read_i64(path: impl AsRef<Path>) -> Option<i64> {
+    read(path).ok()?.split_whitespace().next()?.parse().ok()
 }
 
-/// Yaz. Hata **yutulmaz** — çağıran errno'yu görür (`Sonuc::Reddedildi`).
-pub fn yaz(yol: impl AsRef<Path>, deger: &str) -> io::Result<()> {
-    fs::write(yol, deger.as_bytes())
+/// Write. The error is **not swallowed** — the caller sees the errno (`Outcome::Rejected`).
+pub fn write(path: impl AsRef<Path>, value: &str) -> io::Result<()> {
+    fs::write(path, value.as_bytes())
 }
 
-/// Bir dizin ailesinde `alan` dosyasının içeriği `deger`e eşit olan üyeyi bul.
-fn ara(desen: &str, alan: &str, deger: &str) -> Option<PathBuf> {
-    let (kok, onek) = desen.rsplit_once('/')?;
-    let mut adaylar: Vec<PathBuf> = fs::read_dir(kok)
+/// In a family of directories, find the member whose `field` file contains `value`.
+fn find(pattern: &str, field: &str, value: &str) -> Option<PathBuf> {
+    let (root, prefix) = pattern.rsplit_once('/')?;
+    let mut candidates: Vec<PathBuf> = fs::read_dir(root)
         .ok()?
         .flatten()
         .map(|g| g.path())
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(onek))
+                .is_some_and(|n| n.starts_with(prefix))
         })
         .collect();
-    adaylar.sort();
-    adaylar
+    candidates.sort();
+    candidates
         .into_iter()
-        .find(|p| oku(p.join(alan)).is_ok_and(|v| v == deger))
+        .find(|p| read(p.join(field)).is_ok_and(|v| v == value))
 }
 
-/// hwmon düğümünü **adıyla** çöz: `asus`, `asus_custom_fan_curve`, `acpi_fan`,
+/// Resolve the hwmon node **by name**: `asus`, `asus_custom_fan_curve`, `acpi_fan`,
 /// `coretemp`, `BAT1`, `ACAD`…
-pub fn hwmon(ad: &str) -> Option<PathBuf> {
-    ara("/sys/class/hwmon/hwmon", "name", ad)
+pub fn hwmon(name: &str) -> Option<PathBuf> {
+    find("/sys/class/hwmon/hwmon", "name", name)
 }
 
-/// platform-profile sağlayıcısını adıyla çöz.
+/// Resolve the platform-profile provider by name.
 ///
-/// Bu makinede **iki** sağlayıcı var ve toplu ACPI düğümü ikisinin kesişimi:
+/// This machine has **two** providers and the aggregate ACPI node is their
+/// intersection:
 /// ```text
 /// asus-wmi          [quiet balanced performance]
 /// SoC Power Slider  [low-power balanced performance]
-/// kesişim           [balanced performance]      ← quiet burada YOK
+/// intersection      [balanced performance]      ← quiet is NOT here
 /// ```
-pub fn platform_profile(ad: &str) -> Option<PathBuf> {
-    ara("/sys/class/platform-profile/platform-profile-", "name", ad)
+pub fn platform_profile(name: &str) -> Option<PathBuf> {
+    find("/sys/class/platform-profile/platform-profile-", "name", name)
 }
 
-/// powercap bölgesini çöz. `denetleyici`: `intel-rapl` | `intel-rapl-mmio`.
-pub fn powercap(denetleyici: &str, bolge: &str) -> Option<PathBuf> {
-    ara(&format!("/sys/class/powercap/{denetleyici}:"), "name", bolge)
+/// Resolve a powercap zone. `control_type`: `intel-rapl` | `intel-rapl-mmio`.
+pub fn powercap(control_type: &str, zone: &str) -> Option<PathBuf> {
+    find(&format!("/sys/class/powercap/{control_type}:"), "name", zone)
 }
 
-/// Kısıt indeksini **adıyla** çöz — `constraint_0` asla sabitlenmez.
-/// `ad`: `long_term` | `short_term` | `peak_power`.
-pub fn constraint(bolge: &Path, ad: &str) -> Option<usize> {
-    (0..8).find(|i| oku(bolge.join(format!("constraint_{i}_name"))).is_ok_and(|v| v == ad))
+/// Resolve the constraint index **by name** — `constraint_0` is never hard-coded.
+/// `name`: `long_term` | `short_term` | `peak_power`.
+pub fn constraint(zone: &Path, name: &str) -> Option<usize> {
+    (0..8).find(|i| read(zone.join(format!("constraint_{i}_name"))).is_ok_and(|v| v == name))
 }
 
-/// Vendor kimliğinden PCI aygıtı bul — adres **sabit yazılmaz**.
-/// Bu makinede dGPU `02:00.0`'da; `01:00.0` NVMe SSD'dir.
+/// Find a PCI device from its vendor id — the address is **never hard-coded**.
+/// On this machine the dGPU is at `02:00.0`; `01:00.0` is the NVMe SSD.
 pub fn pci_vendor(vendor: &str) -> Option<PathBuf> {
-    let mut adaylar: Vec<PathBuf> = fs::read_dir("/sys/bus/pci/devices")
+    let mut candidates: Vec<PathBuf> = fs::read_dir("/sys/bus/pci/devices")
         .ok()?
         .flatten()
         .map(|g| g.path())
         .collect();
-    adaylar.sort();
-    adaylar
+    candidates.sort();
+    candidates
         .into_iter()
-        .find(|p| oku(p.join("vendor")).is_ok_and(|v| v == vendor))
+        .find(|p| read(p.join("vendor")).is_ok_and(|v| v == vendor))
 }
 
-/// `asus-nb-wmi` platform düğümü. Buradaki `ppt_*` öznitelikleri **var ve 644**;
-/// ENODEV dönen `asus-armoury` yolu ayrı bir şeydir.
-pub fn asus_nb_wmi(oznitelik: &str) -> PathBuf {
-    Path::new("/sys/devices/platform/asus-nb-wmi").join(oznitelik)
+/// The `asus-nb-wmi` platform node. The `ppt_*` attributes here **exist and are 644**;
+/// the `asus-armoury` path that returns ENODEV is a separate thing.
+pub fn asus_nb_wmi(attr: &str) -> PathBuf {
+    Path::new("/sys/devices/platform/asus-nb-wmi").join(attr)
 }
 
 #[cfg(test)]
-mod testler {
+mod tests {
     use super::*;
 
     #[test]
-    fn hwmon_adiyla_bulunur() {
-        // Bu makinede kesin var olanlar. Yoksa donanım değişmiştir → testin
-        // patlaması doğru davranıştır (§11 regresyon kuralı).
-        assert!(hwmon("coretemp").is_some(), "coretemp hwmon yok");
-        assert!(hwmon("asus").is_some(), "asus hwmon yok");
+    fn hwmon_found_by_name() {
+        // These definitely exist on this machine. If they do not, the hardware
+        // changed → the test failing is the correct behavior (§11 regression rule).
+        assert!(hwmon("coretemp").is_some(), "no coretemp hwmon");
+        assert!(hwmon("asus").is_some(), "no asus hwmon");
     }
 
     #[test]
-    fn asus_wmi_saglayicisi_quiet_sunuyor() {
-        let n = platform_profile("asus-wmi").expect("asus-wmi platform-profile yok");
-        let secenekler = oku(n.join("choices")).unwrap();
+    fn asus_wmi_provider_offers_quiet() {
+        let n = platform_profile("asus-wmi").expect("no asus-wmi platform-profile");
+        let choices = read(n.join("choices")).unwrap();
         assert!(
-            secenekler.contains("quiet"),
-            "asus-wmi düğümünde quiet yok: {secenekler}"
+            choices.contains("quiet"),
+            "no quiet on the asus-wmi node: {choices}"
         );
     }
 
     #[test]
-    fn toplu_acpi_dugumunde_quiet_yok() {
-        // Kesişim kuralının regresyon testi. `hidden_choices` yaması upstream'e
-        // girerse **bu test patlamalı** — o zaman §K3 hedefine ulaşılmış demektir.
-        let s = oku("/sys/firmware/acpi/platform_profile_choices").unwrap();
-        assert!(!s.contains("quiet"), "toplu düğümde quiet çıkmış: {s}");
+    fn aggregate_acpi_node_has_no_quiet() {
+        // Regression test for the intersection rule. If the `hidden_choices` patch
+        // lands upstream **this test must fail** — that means goal §K3 has been reached.
+        let s = read("/sys/firmware/acpi/platform_profile_choices").unwrap();
+        assert!(!s.contains("quiet"), "quiet showed up on the aggregate node: {s}");
     }
 
     #[test]
-    fn rapl_mmio_agaci_var() {
+    fn rapl_mmio_tree_present() {
         assert!(
             powercap("intel-rapl-mmio", "package-0").is_some(),
-            "intel-rapl-mmio:0 yok — RAPL yazımı tek ağaca inecek"
+            "no intel-rapl-mmio:0 — RAPL writes would go down a single tree"
         );
     }
 }
