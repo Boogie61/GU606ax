@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/gu-core", "crates/gu-cli", "crates/gud"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+repository = "https://github.com/boogie/gu606ax"
+
+[workspace.dependencies]
+gu-core = { path = "crates/gu-core" }
+zbus = { version = "5.18", default-features = false, features = ["blocking-api", "async-io"] }
+
+[profile.release]
+lto = "thin"
+strip = true

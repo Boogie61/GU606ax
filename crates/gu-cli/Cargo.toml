@@ -1,0 +1,17 @@
+[package]
+name = "gu-cli"
+description = "gu — GU606AX kontrol araci"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gu"
+path = "src/main.rs"
+
+[dependencies]
+gu-core.workspace = true
+# Yalnız SIGPIPE'ı varsayılana döndürmek için. `gu durum | head` Rust'ın
+# println! panic'i yüzünden çöküyordu; std'de bunun kararlı bir karşılığı yok.
+libc = "0.2"
+serde_json = "1.0.140"
